@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: swiftshuttle-booking
+    runtime: node
+    plan: free
+    buildCommand: npm --prefix backend install && npm --prefix frontend install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DEFAULT_HOLD_TTL_SECONDS
+        value: "120"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: swiftshuttle-db
+          property: connectionString
+
+databases:
+  - name: swiftshuttle-db
+    plan: free
