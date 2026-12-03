@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { Database } from '../db/database.js';
 import { AuthenticatedRequest, requireAuth } from '../auth.js';
+import { parsePositiveIntEnv } from '../config.js';
 import { AppError } from '../errors.js';
 import {
   createEventSchema,
@@ -37,9 +38,20 @@ function requireUuidParam(value: string, label: string): string {
   return value;
 }
 
-export function createBookingRouter(db: Database): Router {
+export function createBookingRouter(
+  db: Database,
+  options: { defaultTtlSeconds?: number } = {}
+): Router {
   const router = Router();
-  const defaultTtlSeconds = Number(process.env.DEFAULT_HOLD_TTL_SECONDS ?? 120);
+  const defaultTtlSeconds =
+    options.defaultTtlSeconds ??
+    parsePositiveIntEnv(
+      process.env.DEFAULT_HOLD_TTL_SECONDS,
+      120,
+      1,
+      600,
+      'DEFAULT_HOLD_TTL_SECONDS'
+    );
 
   router.use(requireAuth);
 

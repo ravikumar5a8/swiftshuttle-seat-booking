@@ -1,8 +1,12 @@
-import 'dotenv/config';
+import { loadBackendEnv } from '../config.js';
 import { createDatabase } from './database.js';
 
+loadBackendEnv();
+
 async function main() {
-  const db = createDatabase();
+  const migrationUrl =
+    process.env.DIRECT_DATABASE_URL?.trim() || process.env.DATABASE_URL;
+  const db = createDatabase({ databaseUrl: migrationUrl });
   try {
     await db.migrate();
     console.log(`Migrations applied successfully using driver=${db.driver}`);

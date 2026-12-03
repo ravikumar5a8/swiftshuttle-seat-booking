@@ -7,6 +7,8 @@
     "build": "npm --prefix frontend run build && npm --prefix backend run build",
     "start": "npm --prefix backend start",
     "migrate": "npm --prefix backend run migrate",
-    "test": "npm --prefix backend test"
+    "test": "npm --prefix backend test && npm --prefix frontend test",
+    "test:backend": "npm --prefix backend test",
+    "test:frontend": "npm --prefix frontend test"
   }
 }

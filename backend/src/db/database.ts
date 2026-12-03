@@ -1,8 +1,14 @@
+
 import { Pool, PoolClient, QueryResultRow } from 'pg';
 import { PGlite } from '@electric-sql/pglite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isNeonConnectionString,
+  parsePositiveIntEnv,
+  resolvePostgresSsl,
+} from '../config.js';
 
 export interface QueryResult<T extends QueryResultRow = QueryResultRow> {
   rows: T[];
@@ -27,6 +33,25 @@ export interface Database {
   close(): Promise<void>;
 }
 
+// Normalize PostgreSQL query results.
+// Multiple SQL statements can return an array of results.
+function normalizePgResult<T extends QueryResultRow>(
+  result: unknown
+): QueryResult<T> {
+  const results = Array.isArray(result) ? result : [result];
+
+  const last = results[results.length - 1] as
+    | { rows?: T[]; rowCount?: number | null }
+    | undefined;
+
+  const rows = last?.rows ?? [];
+
+  return {
+    rows,
+    rowCount: last?.rowCount ?? rows.length,
+  };
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
@@ -49,11 +74,14 @@ async function runMigrations(db: Database): Promise<void> {
       'SELECT version FROM schema_migrations WHERE version = $1',
       [file]
     );
+
     if (existing.rowCount > 0) continue;
 
     const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
+
     await db.withTransaction(async (tx) => {
       await tx.query(sql);
+
       await tx.query(
         'INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
         [file]
@@ -67,13 +95,27 @@ class PostgresDatabase implements Database {
   private pool: Pool;
 
   constructor(connectionString: string) {
-    const isLocal =
-      connectionString.includes('localhost') ||
-      connectionString.includes('127.0.0.1');
+    const isNeon = isNeonConnectionString(connectionString);
+
+    const max = parsePositiveIntEnv(
+      process.env.PG_POOL_MAX,
+      isNeon ? 10 : 20,
+      1,
+      100,
+      'PG_POOL_MAX'
+    );
+
     this.pool = new Pool({
       connectionString,
-      max: 20,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
+      max,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      ssl: resolvePostgresSsl(connectionString),
+    });
+
+    // Prevent idle disconnects from crashing Node.
+    this.pool.on('error', (err) => {
+      console.error('PostgreSQL pool idle client error:', err.message);
     });
   }
 
@@ -82,24 +124,29 @@ class PostgresDatabase implements Database {
     params?: unknown[]
   ): Promise<QueryResult<T>> {
     const res = await this.pool.query<T>(text, params);
-    return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+    return normalizePgResult<T>(res);
   }
 
   async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
     const client: PoolClient = await this.pool.connect();
+
     try {
       await client.query('BEGIN');
+
       const wrapped: DbClient = {
         async query<R extends QueryResultRow = QueryResultRow>(
           text: string,
           params?: unknown[]
         ): Promise<QueryResult<R>> {
           const res = await client.query<R>(text, params);
-          return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+          return normalizePgResult<R>(res);
         },
       };
+
       const result = await fn(wrapped);
+
       await client.query('COMMIT');
+
       return result;
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -142,15 +189,20 @@ class PGliteDatabase implements Database {
     ) {
       const results = await this.pg.exec(text);
       const last = results[results.length - 1];
+
       return {
         rows: (last?.rows ?? []) as T[],
         rowCount: last?.affectedRows ?? last?.rows?.length ?? 0,
       };
     }
+
     const res = await this.pg.query<T>(text, params);
+
     return {
       rows: res.rows,
-      rowCount: res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0),
+      rowCount: res.rows.length > 0
+        ? res.rows.length
+        : (res.affectedRows ?? 0),
     };
   }
 
@@ -169,20 +221,28 @@ class PGliteDatabase implements Database {
             const results = await tx.exec(text);
             const last = results[results.length - 1];
             const lastRows = (last?.rows ?? []) as R[];
+
             return {
               rows: lastRows,
               rowCount:
-                lastRows.length > 0 ? lastRows.length : (last?.affectedRows ?? 0),
+                lastRows.length > 0
+                  ? lastRows.length
+                  : (last?.affectedRows ?? 0),
             };
           }
+
           const res = await tx.query<R>(text, params);
+
           return {
             rows: res.rows,
             rowCount:
-              res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0),
+              res.rows.length > 0
+                ? res.rows.length
+                : (res.affectedRows ?? 0),
           };
         },
       };
+
       return fn(wrapped);
     });
   }
@@ -201,12 +261,15 @@ export function createDatabase(options?: {
   pgliteDir?: string;
 }): Database {
   const databaseUrl = options?.databaseUrl ?? process.env.DATABASE_URL;
+
   if (databaseUrl && databaseUrl.trim().length > 0) {
     return new PostgresDatabase(databaseUrl.trim());
   }
+
   const pgliteDir =
     options?.pgliteDir ??
     process.env.PGLITE_DATA_DIR ??
     path.resolve(__dirname, '../../data/pgdata');
+
   return new PGliteDatabase(pgliteDir);
 }

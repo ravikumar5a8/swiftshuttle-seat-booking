@@ -1,6 +1,27 @@
-import { BookingItem, EventSummary, HoldItem, User } from './types';
+import type { BookingItem, EventSummary, HoldItem, User } from './types.ts';
 
 const TOKEN_STORAGE_KEY = 'swiftshuttle_auth_token';
+
+let serverClockOffsetMs = 0;
+
+export function syncServerClockOffset(
+  serverTimeHeader: string | null,
+  clientNowMs: number = Date.now()
+): void {
+  if (!serverTimeHeader) return;
+  const parsed = Date.parse(serverTimeHeader);
+  if (Number.isFinite(parsed)) {
+    serverClockOffsetMs = parsed - clientNowMs;
+  }
+}
+
+export function getServerNowMs(clientNowMs: number = Date.now()): number {
+  return clientNowMs + serverClockOffsetMs;
+}
+
+export function resetServerClockOffset(): void {
+  serverClockOffsetMs = 0;
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -50,6 +71,8 @@ async function request<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  syncServerClockOffset(res.headers.get('X-Server-Time'));
+
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     const errObj = payload?.error;
@@ -80,6 +103,9 @@ export const api = {
   },
   listEvents() {
     return request<{ events: EventSummary[] }>('/api/events');
+  },
+  getEvent(eventId: string) {
+    return request<{ event: EventSummary }>(`/api/events/${eventId}`);
   },
   createEvent(data: {
     name: string;

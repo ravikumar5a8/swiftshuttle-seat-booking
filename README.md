@@ -62,13 +62,16 @@ Copy `backend/.env.example` to `backend/.env`:
 ```bash
 cp backend/.env.example backend/.env
 ```
-If using a real PostgreSQL instance locally or in production, set `DATABASE_URL` and a strong `JWT_SECRET`.
+If using a real PostgreSQL or **Neon** database locally or in production, set `DATABASE_URL` and a strong `JWT_SECRET`:
+- **Neon PostgreSQL**: Paste your Neon connection string (`?sslmode=require`) into `DATABASE_URL`. Optionally set `DIRECT_DATABASE_URL` to your non-pooled Neon endpoint for `npm run migrate`. When a `neon.tech` URL is detected and `SWEEPER_INTERVAL_MS` is unset, the background sweeper defaults to `0` (lazy-only expiry on every read/write API call) so Neon compute can scale to zero when idle.
+- **Separate test database**: `npm test` defaults to in-memory PGlite (`:memory:`) so production/local data is never touched. To run backend integration tests against PostgreSQL/Neon, pass a dedicated test database via `TEST_DATABASE_URL` (never equal to `DATABASE_URL`).
 
 ### 3. Run migrations & tests
 ```bash
 npm run migrate
 npm test
 ```
+`npm test` runs both the backend (`test:backend`) and frontend (`test:frontend`) test suites.
 
 ### 4. Build and start the full app (backend + built React UI)
 ```bash

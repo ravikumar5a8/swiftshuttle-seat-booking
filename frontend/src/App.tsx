@@ -1,44 +1,50 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, ApiError, getStoredToken, setStoredToken } from './api';
-import { BookingItem, EventSummary, HoldItem, User } from './types';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api,
+  ApiError,
+  getServerNowMs,
+  getStoredToken,
+  setStoredToken,
+} from './api';
+import { AuthView } from './components/AuthView';
+import {
+  CreateTripModal,
+  type NewTripFormState,
+} from './components/CreateTripModal';
+import { BusIcon, PlusIcon, RefreshIcon, SearchIcon } from './components/Icons';
+import { MyBookingsView } from './components/MyBookingsView';
+import { Navbar, type NavTab } from './components/Navbar';
+import { OverviewStrip } from './components/OverviewStrip';
+import { TripCard } from './components/TripCard';
+import { TripDetailsModal } from './components/TripDetailsModal';
+import type { BookingItem, EventSummary, HoldItem, User } from './types';
+import {
+  cleanupResolvedIdempotencyKeys,
+  computeFleetMetrics,
+  filterEvents,
+  getOrCreateIdempotencyKey,
+  parseDepartureTimeToIso,
+  parseRequestedSeats,
+  type TripAvailabilityFilter,
+} from './utils';
 
-type Tab = 'browse' | 'my-bookings';
+const INITIAL_NEW_TRIP: NewTripFormState = {
+  name: '',
+  origin: '',
+  destination: '',
+  departureTime: '',
+  capacity: 20,
+};
 
-function formatCountdown(expiresAtIso: string, nowMs: number): {
-  text: string;
-  secondsLeft: number;
-} {
-  const diffMs = new Date(expiresAtIso).getTime() - nowMs;
-  const secondsLeft = Math.max(0, Math.floor(diffMs / 1000));
-  const mins = Math.floor(secondsLeft / 60);
-  const secs = secondsLeft % 60;
-  return {
-    text: `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
-    secondsLeft,
-  };
-}
-
-function getOrCreateIdempotencyKey(holdId: string): string {
-  const storageKey = `swiftshuttle_idem_${holdId}`;
-  const existing = localStorage.getItem(storageKey);
-  if (existing) return existing;
-  const created =
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? `confirm-${crypto.randomUUID()}`
-      : `confirm-${holdId}-${Date.now()}`;
-  localStorage.setItem(storageKey, created);
-  return created;
-}
-
-function formatDateTime(iso: string | null): string {
-  if (!iso) return 'Flexible schedule';
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+const AVAILABILITY_FILTERS: ReadonlyArray<{
+  id: TripAvailabilityFilter;
+  label: string;
+}> = [
+  { id: 'all', label: 'All Routes' },
+  { id: 'available', label: 'Available' },
+  { id: 'low', label: 'Low Seats' },
+  { id: 'sold-out', label: 'Sold Out' },
+];
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -46,46 +52,71 @@ export default function App() {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
 
-  const [tab, setTab] = useState<Tab>('browse');
+  const [tab, setTab] = useState<NavTab>('browse');
   const [events, setEvents] = useState<EventSummary[]>([]);
+  const [selectedEvent, setSelectedEvent] = useState<EventSummary | null>(null);
   const [holds, setHolds] = useState<HoldItem[]>([]);
   const [bookings, setBookings] = useState<BookingItem[]>([]);
-  const [seatInputs, setSeatInputs] = useState<Record<string, number>>({});
+  const [seatInputs, setSeatInputs] = useState<Record<string, string>>({});
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [availabilityFilter, setAvailabilityFilter] =
+    useState<TripAvailabilityFilter>('all');
 
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [newTrip, setNewTrip] = useState({
-    name: '',
-    origin: '',
-    destination: '',
-    departureTime: '',
-    capacity: 20,
-  });
+  const [newTrip, setNewTrip] = useState<NewTripFormState>(INITIAL_NEW_TRIP);
 
+  const [initialLoading, setInitialLoading] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => getServerNowMs());
 
-  const clearBanner = () => {
+  const refreshInFlightRef = useRef(false);
+
+  const clearBanner = useCallback(() => {
     setErrorMsg(null);
     setSuccessMsg(null);
-  };
+  }, []);
 
-  const refreshData = useCallback(async () => {
-    if (!getStoredToken()) return;
+  const refreshData = useCallback(async (options: { manual?: boolean } = {}) => {
+    if (!getStoredToken() || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setIsRefreshing(true);
     try {
       const [evRes, myRes] = await Promise.all([
         api.listEvents(),
         api.getMyBookings(),
       ]);
       setEvents(evRes.events);
+      setSelectedEvent((prev) =>
+        prev ? (evRes.events.find((e) => e.id === prev.id) ?? null) : null
+      );
       setHolds(myRes.holds);
       setBookings(myRes.bookings);
+      cleanupResolvedIdempotencyKeys(myRes.holds);
+      setNowMs(getServerNowMs());
+      setLastSyncedAt(Date.now());
+      setSyncError(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setStoredToken(null);
         setUser(null);
+      } else {
+        const message =
+          err instanceof Error ? err.message : 'Unable to sync live inventory';
+        setSyncError(message);
+        if (options.manual) {
+          setErrorMsg(message);
+        }
       }
+    } finally {
+      refreshInFlightRef.current = false;
+      setIsRefreshing(false);
+      setInitialLoading(false);
     }
   }, []);
 
@@ -110,19 +141,33 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
+    setInitialLoading(true);
     refreshData();
-    const poll = setInterval(refreshData, 4000);
-    return () => clearInterval(poll);
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshData();
+      }
+    }, 4000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshData();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [user, refreshData]);
 
-  // 1-second tick for TTL countdowns
+  // 1-second tick for TTL countdowns (using server clock offset)
   useEffect(() => {
     if (!user) return;
-    const ticker = setInterval(() => setNowMs(Date.now()), 1000);
+    const ticker = setInterval(() => setNowMs(getServerNowMs()), 1000);
     return () => clearInterval(ticker);
   }, [user]);
 
-  // Trigger immediate server sync when an active hold hits 0s locally
+  // Keep syncing briefly while an active hold reaches 0s locally until server expires it
   const hasJustExpiredHold = useMemo(
     () =>
       holds.some(
@@ -132,12 +177,19 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (user && hasJustExpiredHold) {
-      const t = setTimeout(() => {
+    if (!user || !hasJustExpiredHold) return;
+    const t = setTimeout(() => {
+      refreshData();
+    }, 650);
+    const retryInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
         refreshData();
-      }, 600);
-      return () => clearTimeout(t);
-    }
+      }
+    }, 1500);
+    return () => {
+      clearTimeout(t);
+      clearInterval(retryInterval);
+    };
   }, [user, hasJustExpiredHold, refreshData]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -152,6 +204,7 @@ export default function App() {
       setStoredToken(res.token);
       setUser(res.user);
       setAuthForm({ name: '', email: '', password: '' });
+      setTab('browse');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Authentication failed');
     } finally {
@@ -162,9 +215,23 @@ export default function App() {
   const handleLogout = () => {
     setStoredToken(null);
     setUser(null);
+    setTab('browse');
     setEvents([]);
+    setSelectedEvent(null);
     setHolds([]);
     setBookings([]);
+    setSeatInputs({});
+    setSearchQuery('');
+    setAvailabilityFilter('all');
+    setShowCreateModal(false);
+    setNewTrip(INITIAL_NEW_TRIP);
+    setSyncError(null);
+    setLastSyncedAt(null);
+    clearBanner();
+  };
+
+  const handleTabChange = (nextTab: NavTab) => {
+    setTab(nextTab);
     clearBanner();
   };
 
@@ -173,9 +240,7 @@ export default function App() {
     clearBanner();
     setLoadingAction('create-trip');
     try {
-      const departureIso = newTrip.departureTime
-        ? new Date(newTrip.departureTime).toISOString()
-        : null;
+      const departureIso = parseDepartureTimeToIso(newTrip.departureTime);
       const res = await api.createEvent({
         name: newTrip.name,
         origin: newTrip.origin,
@@ -183,9 +248,11 @@ export default function App() {
         departureTime: departureIso,
         capacity: Number(newTrip.capacity),
       });
-      setSuccessMsg(`Created trip "${res.event.name}" with ${res.event.capacity} seats.`);
+      setSuccessMsg(
+        `Created trip "${res.event.name}" with ${res.event.capacity} seats.`
+      );
       setShowCreateModal(false);
-      setNewTrip({ name: '', origin: '', destination: '', departureTime: '', capacity: 20 });
+      setNewTrip(INITIAL_NEW_TRIP);
       await refreshData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not create trip');
@@ -194,15 +261,41 @@ export default function App() {
     }
   };
 
+  const handleInspectTrip = async (eventId: string) => {
+    clearBanner();
+    setLoadingAction(`inspect-${eventId}`);
+    try {
+      const res = await api.getEvent(eventId);
+      setSelectedEvent(res.event);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load trip details');
+    } finally {
+      setLoadingAction(null);
+    }
+  };
+
   const handlePlaceHold = async (event: EventSummary) => {
     clearBanner();
-    const seats = Math.max(1, Math.floor(seatInputs[event.id] ?? 1));
+    const parsedSeats = parseRequestedSeats(
+      seatInputs[event.id] ?? '1',
+      event.availableSeats
+    );
+    if (!parsedSeats.ok) {
+      setErrorMsg(parsedSeats.message);
+      return;
+    }
+    const seats = parsedSeats.seats;
     setLoadingAction(`hold-${event.id}`);
     try {
       const res = await api.createHold(event.id, seats, 120);
       setSuccessMsg(
         `Held ${res.hold.seats} seat(s) on "${event.name}" for 2 minutes. Confirm in My Bookings before the timer expires.`
       );
+      setSeatInputs((prev) => ({ ...prev, [event.id]: '1' }));
+      if (selectedEvent?.id === event.id) {
+        const refreshed = await api.getEvent(event.id);
+        setSelectedEvent(refreshed.event);
+      }
       await refreshData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to hold seats');
@@ -281,16 +374,44 @@ export default function App() {
     }
   };
 
-  const activeHolds = holds.filter((h) => h.status === 'active');
-  const pastHolds = holds.filter((h) => h.status !== 'active' && h.status !== 'confirmed');
-  const confirmedBookings = bookings.filter((b) => b.status === 'confirmed');
-  const cancelledBookings = bookings.filter((b) => b.status === 'cancelled');
+  const activeHolds = useMemo(
+    () => holds.filter((h) => h.status === 'active'),
+    [holds]
+  );
+  const pastHolds = useMemo(
+    () => holds.filter((h) => h.status !== 'active' && h.status !== 'confirmed'),
+    [holds]
+  );
+  const confirmedBookings = useMemo(
+    () => bookings.filter((b) => b.status === 'confirmed'),
+    [bookings]
+  );
+  const cancelledBookings = useMemo(
+    () => bookings.filter((b) => b.status === 'cancelled'),
+    [bookings]
+  );
+
+  const metrics = useMemo(
+    () => computeFleetMetrics(events, holds, bookings),
+    [events, holds, bookings]
+  );
+
+  const filteredEvents = useMemo(
+    () => filterEvents(events, searchQuery, availabilityFilter),
+    [events, searchQuery, availabilityFilter]
+  );
 
   if (authChecking) {
     return (
       <div className="container">
-        <div className="auth-wrapper card" style={{ textAlign: 'center' }}>
-          Loading SwiftShuttle...
+        <div className="auth-checking card" role="status" aria-live="polite">
+          <div className="brand-badge">
+            <BusIcon size={20} />
+          </div>
+          <div>
+            <strong>Loading SwiftShuttle</strong>
+            <p className="meta-text">Verifying your passenger session...</p>
+          </div>
         </div>
       </div>
     );
@@ -298,151 +419,45 @@ export default function App() {
 
   if (!user) {
     return (
-      <div className="container">
-        <div className="auth-wrapper">
-          <div className="auth-header">
-            <div className="brand-badge" style={{ margin: '0 auto' }}>
-              S
-            </div>
-            <h1>SwiftShuttle Seat Booking</h1>
-            <p>
-              Atomic seat holds, 2-minute TTL auto-release, and idempotent booking
-              confirmations backed by PostgreSQL locks.
-            </p>
-          </div>
-
-          <div className="card">
-            <div className="segmented">
-              <button
-                type="button"
-                className={authMode === 'login' ? 'active' : ''}
-                onClick={() => {
-                  setAuthMode('login');
-                  clearBanner();
-                }}
-              >
-                Log in
-              </button>
-              <button
-                type="button"
-                className={authMode === 'signup' ? 'active' : ''}
-                onClick={() => {
-                  setAuthMode('signup');
-                  clearBanner();
-                }}
-              >
-                Sign up
-              </button>
-            </div>
-
-            {errorMsg && <div className="alert alert-error">{errorMsg}</div>}
-
-            <form onSubmit={handleAuthSubmit}>
-              {authMode === 'signup' && (
-                <div className="form-group">
-                  <label htmlFor="name">Full Name</label>
-                  <input
-                    id="name"
-                    type="text"
-                    required
-                    minLength={2}
-                    placeholder="Ravi Kumar"
-                    value={authForm.name}
-                    onChange={(e) =>
-                      setAuthForm((f) => ({ ...f, name: e.target.value }))
-                    }
-                  />
-                </div>
-              )}
-
-              <div className="form-group">
-                <label htmlFor="email">Email Address</label>
-                <input
-                  id="email"
-                  type="email"
-                  required
-                  placeholder="passenger@example.com"
-                  value={authForm.email}
-                  onChange={(e) =>
-                    setAuthForm((f) => ({ ...f, email: e.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="password">Password</label>
-                <input
-                  id="password"
-                  type="password"
-                  required
-                  minLength={6}
-                  placeholder="Minimum 6 characters"
-                  value={authForm.password}
-                  onChange={(e) =>
-                    setAuthForm((f) => ({ ...f, password: e.target.value }))
-                  }
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="btn btn-primary"
-                style={{ width: '100%', marginTop: 6 }}
-                disabled={loadingAction === 'auth'}
-              >
-                {loadingAction === 'auth'
-                  ? 'Please wait...'
-                  : authMode === 'signup'
-                    ? 'Create Account'
-                    : 'Log In'}
-              </button>
-            </form>
-          </div>
-        </div>
-      </div>
+      <AuthView
+        authMode={authMode}
+        authForm={authForm}
+        loading={loadingAction === 'auth'}
+        errorMsg={errorMsg}
+        onModeChange={(mode) => {
+          setAuthMode(mode);
+          clearBanner();
+        }}
+        onFieldChange={(field, value) =>
+          setAuthForm((f) => ({ ...f, [field]: value }))
+        }
+        onSubmit={handleAuthSubmit}
+      />
     );
   }
 
   return (
     <>
-      <nav className="navbar">
-        <div className="brand">
-          <div className="brand-badge">S</div>
-          <span>SwiftShuttle</span>
-        </div>
-
-        <div className="nav-tabs">
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'browse' ? 'active' : ''}`}
-            onClick={() => setTab('browse')}
-          >
-            Browse Trips ({events.length})
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'my-bookings' ? 'active' : ''}`}
-            onClick={() => setTab('my-bookings')}
-          >
-            My Bookings ({activeHolds.length + confirmedBookings.length})
-          </button>
-        </div>
-
-        <div className="nav-user">
-          <span className="user-pill">{user.name}</span>
-          <button type="button" className="btn btn-ghost" onClick={handleLogout}>
-            Sign out
-          </button>
-        </div>
-      </nav>
+      <Navbar
+        user={user}
+        tab={tab}
+        eventsCount={events.length}
+        activeItemsCount={activeHolds.length + confirmedBookings.length}
+        activeHoldCount={activeHolds.length}
+        isRefreshing={isRefreshing}
+        lastSyncedAt={lastSyncedAt}
+        syncError={syncError}
+        onTabChange={handleTabChange}
+        onLogout={handleLogout}
+      />
 
       <main className="container">
         {errorMsg && (
-          <div className="alert alert-error">
+          <div className="alert alert-error" role="alert">
             <span>{errorMsg}</span>
             <button
               type="button"
-              className="btn btn-ghost"
+              className="btn btn-ghost btn-sm"
               onClick={() => setErrorMsg(null)}
             >
               Dismiss
@@ -451,21 +466,21 @@ export default function App() {
         )}
 
         {successMsg && (
-          <div className="alert alert-success">
+          <div className="alert alert-success" role="status" aria-live="polite">
             <span>{successMsg}</span>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="alert-actions">
               {tab === 'browse' && activeHolds.length > 0 && (
                 <button
                   type="button"
-                  className="btn btn-success"
-                  onClick={() => setTab('my-bookings')}
+                  className="btn btn-success btn-sm"
+                  onClick={() => handleTabChange('my-bookings')}
                 >
                   Open My Bookings
                 </button>
               )}
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="btn btn-ghost btn-sm"
                 onClick={() => setSuccessMsg(null)}
               >
                 Dismiss
@@ -474,377 +489,192 @@ export default function App() {
           </div>
         )}
 
+        <OverviewStrip
+          metrics={metrics}
+          onOpenMyBookings={() => handleTabChange('my-bookings')}
+        />
+
         {tab === 'browse' && (
           <>
             <div className="page-header">
               <div>
+                <span className="eyebrow">Real-Time Dispatch</span>
                 <h1>Live Bus &amp; Shuttle Routes</h1>
                 <p>
-                  Hold 1–N seats for 2 minutes. Expired holds return automatically to
-                  live inventory.
+                  Place atomic 2-minute seat holds. Unconfirmed holds return
+                  automatically to live inventory.
                 </p>
               </div>
               <div className="header-actions">
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  onClick={() => refreshData()}
+                  disabled={isRefreshing}
+                  onClick={() => refreshData({ manual: true })}
                 >
-                  Refresh
+                  <RefreshIcon size={15} />
+                  <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => setShowCreateModal((s) => !s)}
+                  onClick={() => setShowCreateModal(true)}
                 >
-                  {showCreateModal ? 'Close Form' : '+ Create Trip (Organiser)'}
+                  <PlusIcon size={16} />
+                  <span>Create Trip</span>
                 </button>
               </div>
             </div>
 
-            {showCreateModal && (
-              <div className="card" style={{ marginBottom: 22 }}>
-                <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>
-                  Create New Limited-Capacity Bus Trip
-                </h2>
-                <form onSubmit={handleCreateTrip}>
-                  <div className="modal-grid">
-                    <div className="form-group">
-                      <label htmlFor="trip-name">Trip Name</label>
-                      <input
-                        id="trip-name"
-                        required
-                        minLength={2}
-                        placeholder="Airport Express #405"
-                        value={newTrip.name}
-                        onChange={(e) =>
-                          setNewTrip((t) => ({ ...t, name: e.target.value }))
-                        }
-                      />
-                    </div>
-                    <div className="form-group">
-                      <label htmlFor="trip-capacity">Seat Capacity</label>
-                      <input
-                        id="trip-capacity"
-                        type="number"
-                        required
-                        min={1}
-                        max={100000}
-                        value={newTrip.capacity}
-                        onChange={(e) =>
-                          setNewTrip((t) => ({
-                            ...t,
-                            capacity: Number(e.target.value),
-                          }))
-                        }
-                      />
-                    </div>
-                    <div className="form-group">
-                      <label htmlFor="trip-origin">Origin</label>
-                      <input
-                        id="trip-origin"
-                        required
-                        placeholder="Hyderabad Central"
-                        value={newTrip.origin}
-                        onChange={(e) =>
-                          setNewTrip((t) => ({ ...t, origin: e.target.value }))
-                        }
-                      />
-                    </div>
-                    <div className="form-group">
-                      <label htmlFor="trip-destination">Destination</label>
-                      <input
-                        id="trip-destination"
-                        required
-                        placeholder="Bengaluru Majestic"
-                        value={newTrip.destination}
-                        onChange={(e) =>
-                          setNewTrip((t) => ({ ...t, destination: e.target.value }))
-                        }
-                      />
-                    </div>
-                  </div>
-                  <div className="form-group" style={{ maxWidth: 280 }}>
-                    <label htmlFor="trip-departure">Departure Time (Optional)</label>
-                    <input
-                      id="trip-departure"
-                      type="datetime-local"
-                      value={newTrip.departureTime}
-                      onChange={(e) =>
-                        setNewTrip((t) => ({ ...t, departureTime: e.target.value }))
-                      }
-                    />
-                  </div>
+            <div className="toolbar" role="region" aria-label="Route search and filters">
+              <div className="search-box">
+                <SearchIcon size={16} className="search-icon" />
+                <input
+                  type="search"
+                  placeholder="Search routes, origins, destinations, or organizers..."
+                  aria-label="Search routes"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+              </div>
+
+              <div className="filter-chips" role="group" aria-label="Availability filter">
+                {AVAILABILITY_FILTERS.map((chip) => (
                   <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={loadingAction === 'create-trip'}
+                    key={chip.id}
+                    type="button"
+                    className={`filter-chip ${
+                      availabilityFilter === chip.id ? 'active' : ''
+                    }`}
+                    aria-pressed={availabilityFilter === chip.id}
+                    onClick={() => setAvailabilityFilter(chip.id)}
                   >
-                    {loadingAction === 'create-trip' ? 'Creating...' : 'Publish Trip'}
+                    {chip.label}
                   </button>
-                </form>
+                ))}
+              </div>
+            </div>
+
+            {initialLoading ? (
+              <div className="grid" aria-label="Loading trips">
+                {[1, 2, 3].map((n) => (
+                  <div key={n} className="card skeleton-card">
+                    <div className="skeleton-line skeleton-title" />
+                    <div className="skeleton-line skeleton-sub" />
+                    <div className="skeleton-line skeleton-bar" />
+                    <div className="skeleton-line skeleton-btn" />
+                  </div>
+                ))}
+              </div>
+            ) : events.length === 0 ? (
+              <div className="card empty-state">
+                <BusIcon size={24} />
+                <div>
+                  <strong>No bus routes published yet</strong>
+                  <p className="meta-text">
+                    Publish a limited-capacity route to begin testing live seat holds
+                    and bookings.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setShowCreateModal(true)}
+                >
+                  <PlusIcon size={16} />
+                  <span>Publish First Trip</span>
+                </button>
+              </div>
+            ) : filteredEvents.length === 0 ? (
+              <div className="card empty-state">
+                <SearchIcon size={22} />
+                <div>
+                  <strong>No routes match your filter</strong>
+                  <p className="meta-text">
+                    Try clearing your search query or switching back to All Routes.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setAvailabilityFilter('all');
+                  }}
+                >
+                  Reset Filters
+                </button>
+              </div>
+            ) : (
+              <div className="grid">
+                {filteredEvents.map((ev) => (
+                  <TripCard
+                    key={ev.id}
+                    event={ev}
+                    seatInput={seatInputs[ev.id] ?? '1'}
+                    holding={loadingAction === `hold-${ev.id}`}
+                    inspecting={loadingAction === `inspect-${ev.id}`}
+                    onSeatInputChange={(value) =>
+                      setSeatInputs((prev) => ({ ...prev, [ev.id]: value }))
+                    }
+                    onPlaceHold={() => handlePlaceHold(ev)}
+                    onInspect={() => handleInspectTrip(ev.id)}
+                  />
+                ))}
               </div>
             )}
-
-            <div className="grid">
-              {events.map((ev) => {
-                const confirmedPct = (ev.confirmedSeats / ev.capacity) * 100;
-                const heldPct = (ev.activeHeldSeats / ev.capacity) * 100;
-                const badgeClass =
-                  ev.availableSeats === 0
-                    ? 'badge-full'
-                    : ev.availableSeats <= Math.max(2, Math.floor(ev.capacity * 0.2))
-                      ? 'badge-low'
-                      : 'badge-available';
-
-                const requestedSeats = seatInputs[ev.id] ?? 1;
-
-                return (
-                  <div key={ev.id} className="card trip-card">
-                    <div className="trip-top">
-                      <div>
-                        <h3 className="trip-title">{ev.name}</h3>
-                        {(ev.origin || ev.destination) && (
-                          <div className="route-line">
-                            {ev.origin || 'Origin'} &rarr; {ev.destination || 'Destination'}
-                          </div>
-                        )}
-                        <div className="meta-text" style={{ marginTop: 4 }}>
-                          {formatDateTime(ev.departureTime)} &bull; By {ev.organizerName}
-                        </div>
-                      </div>
-                      <span className={`badge ${badgeClass}`}>
-                        {ev.availableSeats === 0
-                          ? 'Sold Out'
-                          : `${ev.availableSeats} / ${ev.capacity} left`}
-                      </span>
-                    </div>
-
-                    <div>
-                      <div className="seat-bar" title="Confirmed (green) / Held (amber)">
-                        <div
-                          className="seat-bar-confirmed"
-                          style={{ width: `${confirmedPct}%` }}
-                        />
-                        <div
-                          className="seat-bar-held"
-                          style={{ width: `${heldPct}%` }}
-                        />
-                      </div>
-                      <div className="ledger-row" style={{ marginTop: 6 }}>
-                        <span>Avail: {ev.availableSeats}</span>
-                        <span>Held: {ev.activeHeldSeats}</span>
-                        <span>Booked: {ev.confirmedSeats}</span>
-                        <span>Cap: {ev.capacity}</span>
-                      </div>
-                    </div>
-
-                    <div className="hold-form">
-                      <input
-                        type="number"
-                        min={1}
-                        max={Math.max(1, ev.availableSeats)}
-                        value={requestedSeats}
-                        disabled={ev.availableSeats === 0}
-                        aria-label={`Seats to hold for ${ev.name}`}
-                        onChange={(e) =>
-                          setSeatInputs((prev) => ({
-                            ...prev,
-                            [ev.id]: Number(e.target.value),
-                          }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ flex: 1 }}
-                        disabled={
-                          ev.availableSeats === 0 ||
-                          loadingAction === `hold-${ev.id}`
-                        }
-                        onClick={() => handlePlaceHold(ev)}
-                      >
-                        {loadingAction === `hold-${ev.id}`
-                          ? 'Holding...'
-                          : 'Hold Seats (2m TTL)'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
           </>
         )}
 
         {tab === 'my-bookings' && (
-          <>
-            <div className="page-header">
-              <div>
-                <h1>My Holds &amp; Bookings</h1>
-                <p>
-                  Confirm active holds before their TTL expires, or cancel to release
-                  seats immediately.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => refreshData()}
-              >
-                Sync Now
-              </button>
-            </div>
-
-            <h2 className="section-title">Active Holds ({activeHolds.length})</h2>
-            {activeHolds.length === 0 ? (
-              <div className="card meta-text">
-                No active holds. Go to Browse Trips to reserve seats.
-              </div>
-            ) : (
-              <div className="item-list">
-                {activeHolds.map((hold) => {
-                  const { text, secondsLeft } = formatCountdown(
-                    hold.expiresAt,
-                    nowMs
-                  );
-                  return (
-                    <div key={hold.id} className="card booking-row">
-                      <div className="booking-info">
-                        <h3>
-                          {hold.eventName} &mdash; {hold.seats} seat(s)
-                        </h3>
-                        <div className="meta-text">
-                          {hold.origin && hold.destination
-                            ? `${hold.origin} → ${hold.destination} • `
-                            : ''}
-                          {formatDateTime(hold.departureTime)}
-                        </div>
-                        <div className="mono" style={{ marginTop: 4 }}>
-                          Hold ID: {hold.id}
-                        </div>
-                      </div>
-
-                      <div className="booking-actions">
-                        <span
-                          className={`ttl-pill ${secondsLeft <= 20 ? 'urgent' : ''}`}
-                        >
-                          {secondsLeft === 0 ? 'Expiring...' : `TTL ${text}`}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-success"
-                          disabled={
-                            secondsLeft === 0 ||
-                            loadingAction === `confirm-${hold.id}`
-                          }
-                          onClick={() => handleConfirmHold(hold)}
-                        >
-                          {loadingAction === `confirm-${hold.id}`
-                            ? 'Confirming...'
-                            : 'Confirm Booking'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger"
-                          disabled={loadingAction === `cancel-hold-${hold.id}`}
-                          onClick={() => handleCancelHold(hold.id)}
-                        >
-                          Cancel Hold
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <h2 className="section-title">
-              Confirmed Bookings ({confirmedBookings.length})
-            </h2>
-            {confirmedBookings.length === 0 ? (
-              <div className="card meta-text">No confirmed bookings yet.</div>
-            ) : (
-              <div className="item-list">
-                {confirmedBookings.map((booking) => (
-                  <div key={booking.id} className="card booking-row">
-                    <div className="booking-info">
-                      <h3>
-                        {booking.eventName} &mdash; {booking.seats} seat(s){' '}
-                        <span className="badge badge-confirmed">Confirmed</span>
-                      </h3>
-                      <div className="meta-text">
-                        {booking.origin && booking.destination
-                          ? `${booking.origin} → ${booking.destination} • `
-                          : ''}
-                        Confirmed {formatDateTime(booking.createdAt)}
-                      </div>
-                      <div className="mono" style={{ marginTop: 4 }}>
-                        Booking: {booking.id} | Idempotency-Key: {booking.idempotencyKey}
-                      </div>
-                    </div>
-
-                    <div className="booking-actions">
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        disabled={loadingAction === `replay-${booking.id}`}
-                        onClick={() => handleReplayConfirmCheck(booking)}
-                      >
-                        Test Idempotent Retry
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        disabled={loadingAction === `cancel-booking-${booking.id}`}
-                        onClick={() => handleCancelBooking(booking.id)}
-                      >
-                        Cancel Booking
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {(pastHolds.length > 0 || cancelledBookings.length > 0) && (
-              <>
-                <h2 className="section-title">
-                  Expired &amp; Cancelled History (
-                  {pastHolds.length + cancelledBookings.length})
-                </h2>
-                <div className="item-list">
-                  {cancelledBookings.map((b) => (
-                    <div key={`b-${b.id}`} className="card booking-row">
-                      <div className="booking-info">
-                        <h3>
-                          {b.eventName} &mdash; {b.seats} seat(s) (Booking){' '}
-                          <span className="badge badge-cancelled">Cancelled</span>
-                        </h3>
-                        <div className="meta-text">
-                          Cancelled {formatDateTime(b.cancelledAt ?? b.updatedAt)}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                  {pastHolds.map((h) => (
-                    <div key={`h-${h.id}`} className="card booking-row">
-                      <div className="booking-info">
-                        <h3>
-                          {h.eventName} &mdash; {h.seats} seat(s) (Hold){' '}
-                          <span className={`badge badge-${h.status}`}>{h.status}</span>
-                        </h3>
-                        <div className="meta-text">
-                          Updated {formatDateTime(h.updatedAt)}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </>
+          <MyBookingsView
+            activeHolds={activeHolds}
+            pastHolds={pastHolds}
+            confirmedBookings={confirmedBookings}
+            cancelledBookings={cancelledBookings}
+            nowMs={nowMs}
+            loadingAction={loadingAction}
+            isRefreshing={isRefreshing}
+            onRefresh={() => refreshData({ manual: true })}
+            onBrowseTrips={() => handleTabChange('browse')}
+            onConfirmHold={handleConfirmHold}
+            onCancelHold={handleCancelHold}
+            onReplayConfirmCheck={handleReplayConfirmCheck}
+            onCancelBooking={handleCancelBooking}
+          />
         )}
       </main>
+
+      <CreateTripModal
+        open={showCreateModal}
+        trip={newTrip}
+        loading={loadingAction === 'create-trip'}
+        onChange={setNewTrip}
+        onClose={() => setShowCreateModal(false)}
+        onSubmit={handleCreateTrip}
+      />
+
+      <TripDetailsModal
+        event={selectedEvent}
+        seatInput={selectedEvent ? (seatInputs[selectedEvent.id] ?? '1') : '1'}
+        syncing={
+          selectedEvent ? loadingAction === `inspect-${selectedEvent.id}` : false
+        }
+        holding={
+          selectedEvent ? loadingAction === `hold-${selectedEvent.id}` : false
+        }
+        onSeatInputChange={(value) => {
+          if (!selectedEvent) return;
+          setSeatInputs((prev) => ({ ...prev, [selectedEvent.id]: value }));
+        }}
+        onPlaceHold={() => {
+          if (selectedEvent) handlePlaceHold(selectedEvent);
+        }}
+        onSync={() => {
+          if (selectedEvent) handleInspectTrip(selectedEvent.id);
+        }}
+        onClose={() => setSelectedEvent(null)}
+      />
     </>
   );
 }

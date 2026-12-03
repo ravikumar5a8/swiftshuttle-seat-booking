@@ -234,6 +234,7 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
     departure_time: Date | string | null;
     capacity: number;
     remaining_seats: number;
+    stale_unclaimed_seats: number;
     active_held_seats: number;
     confirmed_seats: number;
     created_at: Date | string;
@@ -249,6 +250,11 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
       e.departure_time,
       e.capacity,
       e.remaining_seats,
+      COALESCE((
+        SELECT SUM(h.seats)::int
+        FROM holds h
+        WHERE h.event_id = e.id AND h.status = 'active' AND h.expires_at <= NOW()
+      ), 0) AS stale_unclaimed_seats,
       COALESCE((
         SELECT SUM(h.seats)::int
         FROM holds h
@@ -275,7 +281,7 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
     destination: r.destination,
     departureTime: r.departure_time ? toIso(r.departure_time) : null,
     capacity: Number(r.capacity),
-    availableSeats: Number(r.remaining_seats),
+    availableSeats: Number(r.remaining_seats) + Number(r.stale_unclaimed_seats),
     activeHeldSeats: Number(r.active_held_seats),
     confirmedSeats: Number(r.confirmed_seats),
     createdAt: toIso(r.created_at),

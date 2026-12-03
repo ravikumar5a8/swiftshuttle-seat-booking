@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { createDatabase, Database } from '../src/db/database.js';
+import { seedDemoRoutes } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
 
 let db: Database;
@@ -72,7 +73,20 @@ async function createTrip(token: string, capacity: number, name = 'Express Bus')
 
 describe('Bus Seat Booking Backend (G1-G5 & Edge Cases)', () => {
   before(async () => {
-    db = createDatabase({ pgliteDir: ':memory:' });
+    const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+    if (testDatabaseUrl) {
+      if (
+        process.env.DATABASE_URL &&
+        testDatabaseUrl === process.env.DATABASE_URL.trim()
+      ) {
+        throw new Error(
+          'TEST_DATABASE_URL must point to a separate test database, not DATABASE_URL'
+        );
+      }
+      db = createDatabase({ databaseUrl: testDatabaseUrl });
+    } else {
+      db = createDatabase({ pgliteDir: ':memory:' });
+    }
     await db.migrate();
     const app = createApp(db);
     server = app.listen(0);
@@ -478,5 +492,59 @@ describe('Bus Seat Booking Backend (G1-G5 & Edge Cases)', () => {
         ev.data.event.confirmedSeats,
       ev.data.event.capacity
     );
+  });
+
+  it('exposes X-Server-Time header and reconciles listEvents even after hold expiry', async () => {
+    const user = await signupUser('List Ledger User');
+    const trip = await createTrip(user.token, 5, 'List Ledger Shuttle');
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const serverTime = healthRes.headers.get('x-server-time');
+    assert.ok(serverTime && !Number.isNaN(Date.parse(serverTime)));
+
+    const holdRes = await api(`/api/events/${trip.id}/holds`, {
+      method: 'POST',
+      token: user.token,
+      body: { seats: 3, ttlSeconds: 1 },
+    });
+    assert.equal(holdRes.status, 201);
+
+    await new Promise((r) => setTimeout(r, 1200));
+
+    const listRes = await api<{
+      events: Array<{
+        id: string;
+        capacity: number;
+        availableSeats: number;
+        activeHeldSeats: number;
+        confirmedSeats: number;
+      }>;
+    }>('/api/events', { token: user.token });
+
+    const listed = listRes.data.events.find((e) => e.id === trip.id);
+    assert.ok(listed);
+    assert.equal(listed.availableSeats, 5);
+    assert.equal(listed.activeHeldSeats, 0);
+    assert.equal(listed.confirmedSeats, 0);
+  });
+
+  it('seeds demo routes at most once under concurrent startup calls', async () => {
+    const isolatedDb = createDatabase({ pgliteDir: ':memory:' });
+    await isolatedDb.migrate();
+    try {
+      const results = await Promise.all([
+        seedDemoRoutes(isolatedDb),
+        seedDemoRoutes(isolatedDb),
+      ]);
+      assert.equal(results.filter(Boolean).length, 1);
+
+      const countRes = await isolatedDb.query<{ count: string }>(
+        'SELECT COUNT(*)::text AS count FROM events'
+      );
+      assert.equal(Number(countRes.rows[0]?.count ?? 0), 3);
+    } finally {
+      await isolatedDb.close();
+    }
   });
 });

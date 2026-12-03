@@ -6,22 +6,39 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Database } from './db/database.js';
 import { AppError } from './errors.js';
+import { parseCorsOrigins } from './config.js';
 import { createAuthRouter } from './routes/authRoutes.js';
 import { createBookingRouter } from './routes/bookingRoutes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function createApp(db: Database): express.Express {
+export interface AppOptions {
+  corsOrigins?: string[] | '*';
+  defaultHoldTtlSeconds?: number;
+}
+
+export function createApp(db: Database, options: AppOptions = {}): express.Express {
   const app = express();
+  const corsOrigins = options.corsOrigins ?? parseCorsOrigins(process.env.CORS_ORIGIN);
 
   app.use(
     helmet({
       contentSecurityPolicy: false,
     })
   );
-  app.use(cors());
+  app.use(
+    cors({
+      origin: corsOrigins === '*' ? true : corsOrigins,
+      exposedHeaders: ['X-Server-Time'],
+    })
+  );
   app.use(express.json({ limit: '100kb' }));
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Server-Time', new Date().toISOString());
+    next();
+  });
 
   app.get('/api/health', async (_req, res, next) => {
     try {
@@ -37,7 +54,12 @@ export function createApp(db: Database): express.Express {
   });
 
   app.use('/api/auth', createAuthRouter(db));
-  app.use('/api', createBookingRouter(db));
+  app.use(
+    '/api',
+    createBookingRouter(db, {
+      defaultTtlSeconds: options.defaultHoldTtlSeconds,
+    })
+  );
 
   // Unknown API endpoints return JSON 404
   app.use('/api', (_req, res) => {
