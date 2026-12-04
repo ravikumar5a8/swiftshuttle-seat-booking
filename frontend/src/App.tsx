@@ -11,28 +11,41 @@ import {
   CreateTripModal,
   type NewTripFormState,
 } from './components/CreateTripModal';
-import { BusIcon, PlusIcon, RefreshIcon, SearchIcon } from './components/Icons';
+import {
+  AlertCircleIcon,
+  BusIcon,
+  CheckCircleIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+} from './components/Icons';
 import { MyBookingsView } from './components/MyBookingsView';
 import { Navbar, type NavTab } from './components/Navbar';
-import { OverviewStrip } from './components/OverviewStrip';
-import { TripCard } from './components/TripCard';
-import { TripDetailsModal } from './components/TripDetailsModal';
+import { SearchHero } from './components/SearchHero';
+import { SeatSelectionModal } from './components/SeatSelectionModal';
+import { TripRow } from './components/TripRow';
 import type { BookingItem, EventSummary, HoldItem, User } from './types';
 import {
   cleanupResolvedIdempotencyKeys,
-  computeFleetMetrics,
-  filterEvents,
+  filterTrips,
   getOrCreateIdempotencyKey,
+  mergeConfirmedBooking,
   parseDepartureTimeToIso,
-  parseRequestedSeats,
+  rememberSeatLabels,
+  sortTrips,
   type TripAvailabilityFilter,
+  type TripSortOption,
 } from './utils';
 
 const INITIAL_NEW_TRIP: NewTripFormState = {
   name: '',
   origin: '',
   destination: '',
+  operatorName: '',
+  coachType: 'AC Seater',
   departureTime: '',
+  arrivalTime: '',
+  priceInr: '',
   capacity: 20,
 };
 
@@ -40,7 +53,7 @@ const AVAILABILITY_FILTERS: ReadonlyArray<{
   id: TripAvailabilityFilter;
   label: string;
 }> = [
-  { id: 'all', label: 'All Routes' },
+  { id: 'all', label: 'All Buses' },
   { id: 'available', label: 'Available' },
   { id: 'low', label: 'Low Seats' },
   { id: 'sold-out', label: 'Sold Out' },
@@ -57,11 +70,13 @@ export default function App() {
   const [selectedEvent, setSelectedEvent] = useState<EventSummary | null>(null);
   const [holds, setHolds] = useState<HoldItem[]>([]);
   const [bookings, setBookings] = useState<BookingItem[]>([]);
-  const [seatInputs, setSeatInputs] = useState<Record<string, string>>({});
 
-  const [searchQuery, setSearchQuery] = useState('');
+  const [originFilter, setOriginFilter] = useState('');
+  const [destinationFilter, setDestinationFilter] = useState('');
+  const [dateFilter, setDateFilter] = useState('');
   const [availabilityFilter, setAvailabilityFilter] =
     useState<TripAvailabilityFilter>('all');
+  const [sortBy, setSortBy] = useState<TripSortOption>('newest');
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTrip, setNewTrip] = useState<NewTripFormState>(INITIAL_NEW_TRIP);
@@ -76,49 +91,64 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => getServerNowMs());
 
   const refreshInFlightRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const resultsRef = useRef<HTMLElement | null>(null);
 
   const clearBanner = useCallback(() => {
     setErrorMsg(null);
     setSuccessMsg(null);
   }, []);
 
-  const refreshData = useCallback(async (options: { manual?: boolean } = {}) => {
-    if (!getStoredToken() || refreshInFlightRef.current) return;
-    refreshInFlightRef.current = true;
-    setIsRefreshing(true);
-    try {
-      const [evRes, myRes] = await Promise.all([
-        api.listEvents(),
-        api.getMyBookings(),
-      ]);
-      setEvents(evRes.events);
-      setSelectedEvent((prev) =>
-        prev ? (evRes.events.find((e) => e.id === prev.id) ?? null) : null
-      );
-      setHolds(myRes.holds);
-      setBookings(myRes.bookings);
-      cleanupResolvedIdempotencyKeys(myRes.holds);
-      setNowMs(getServerNowMs());
-      setLastSyncedAt(Date.now());
-      setSyncError(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setStoredToken(null);
-        setUser(null);
-      } else {
-        const message =
-          err instanceof Error ? err.message : 'Unable to sync live inventory';
-        setSyncError(message);
-        if (options.manual) {
-          setErrorMsg(message);
+  const refreshData = useCallback(
+    async (options: { manual?: boolean; force?: boolean } = {}) => {
+      if (!getStoredToken()) return;
+      const shouldForce = Boolean(options.force || options.manual);
+      if (refreshInFlightRef.current && !shouldForce) return;
+
+      const seq = ++refreshSeqRef.current;
+      refreshInFlightRef.current = true;
+      setIsRefreshing(true);
+      try {
+        const [evRes, myRes] = await Promise.all([
+          api.listEvents(),
+          api.getMyBookings(),
+        ]);
+        // Ignore stale responses if a newer forced refresh has already started.
+        if (seq !== refreshSeqRef.current) return;
+
+        setEvents(evRes.events);
+        setSelectedEvent((prev) =>
+          prev ? (evRes.events.find((e) => e.id === prev.id) ?? null) : null
+        );
+        setHolds(myRes.holds);
+        setBookings(myRes.bookings);
+        cleanupResolvedIdempotencyKeys(myRes.holds);
+        setNowMs(getServerNowMs());
+        setLastSyncedAt(Date.now());
+        setSyncError(null);
+      } catch (err) {
+        if (seq !== refreshSeqRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setStoredToken(null);
+          setUser(null);
+        } else {
+          const message =
+            err instanceof Error ? err.message : 'Unable to sync live inventory';
+          setSyncError(message);
+          if (options.manual) {
+            setErrorMsg(message);
+          }
+        }
+      } finally {
+        if (seq === refreshSeqRef.current) {
+          refreshInFlightRef.current = false;
+          setIsRefreshing(false);
+          setInitialLoading(false);
         }
       }
-    } finally {
-      refreshInFlightRef.current = false;
-      setIsRefreshing(false);
-      setInitialLoading(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     const token = getStoredToken();
@@ -167,7 +197,7 @@ export default function App() {
     return () => clearInterval(ticker);
   }, [user]);
 
-  // Keep syncing briefly while an active hold reaches 0s locally until server expires it
+  // Keep syncing while any active hold reaches 0s locally until server flips it to expired
   const hasJustExpiredHold = useMemo(
     () =>
       holds.some(
@@ -220,9 +250,11 @@ export default function App() {
     setSelectedEvent(null);
     setHolds([]);
     setBookings([]);
-    setSeatInputs({});
-    setSearchQuery('');
+    setOriginFilter('');
+    setDestinationFilter('');
+    setDateFilter('');
     setAvailabilityFilter('all');
+    setSortBy('newest');
     setShowCreateModal(false);
     setNewTrip(INITIAL_NEW_TRIP);
     setSyncError(null);
@@ -233,6 +265,9 @@ export default function App() {
   const handleTabChange = (nextTab: NavTab) => {
     setTab(nextTab);
     clearBanner();
+    if (nextTab === 'my-bookings') {
+      void refreshData({ force: true });
+    }
   };
 
   const handleCreateTrip = async (e: React.FormEvent) => {
@@ -241,18 +276,30 @@ export default function App() {
     setLoadingAction('create-trip');
     try {
       const departureIso = parseDepartureTimeToIso(newTrip.departureTime);
+      const arrivalIso = parseDepartureTimeToIso(newTrip.arrivalTime);
+      const parsedPrice = newTrip.priceInr.trim()
+        ? Number(newTrip.priceInr.trim())
+        : 0;
+      if (!Number.isInteger(parsedPrice) || parsedPrice < 0) {
+        throw new Error('Ticket price must be a whole non-negative amount');
+      }
       const res = await api.createEvent({
         name: newTrip.name,
         origin: newTrip.origin,
         destination: newTrip.destination,
+        operatorName: newTrip.operatorName,
+        coachType: newTrip.coachType,
         departureTime: departureIso,
+        arrivalTime: arrivalIso,
+        priceInr: parsedPrice,
         capacity: Number(newTrip.capacity),
       });
       setSuccessMsg(
-        `Created trip "${res.event.name}" with ${res.event.capacity} seats.`
+        `Published route "${res.event.name}" with ${res.event.capacity} coach seats.`
       );
       setShowCreateModal(false);
       setNewTrip(INITIAL_NEW_TRIP);
+      setTab('browse');
       await refreshData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not create trip');
@@ -261,7 +308,7 @@ export default function App() {
     }
   };
 
-  const handleInspectTrip = async (eventId: string) => {
+  const handleOpenSeatModal = async (eventId: string) => {
     clearBanner();
     setLoadingAction(`inspect-${eventId}`);
     try {
@@ -274,32 +321,29 @@ export default function App() {
     }
   };
 
-  const handlePlaceHold = async (event: EventSummary) => {
+  const handlePlaceHoldFromModal = async (
+    event: EventSummary,
+    seats: number,
+    seatLabels: string[]
+  ): Promise<boolean> => {
     clearBanner();
-    const parsedSeats = parseRequestedSeats(
-      seatInputs[event.id] ?? '1',
-      event.availableSeats
-    );
-    if (!parsedSeats.ok) {
-      setErrorMsg(parsedSeats.message);
-      return;
-    }
-    const seats = parsedSeats.seats;
     setLoadingAction(`hold-${event.id}`);
     try {
       const res = await api.createHold(event.id, seats, 120);
-      setSuccessMsg(
-        `Held ${res.hold.seats} seat(s) on "${event.name}" for 2 minutes. Confirm in My Bookings before the timer expires.`
-      );
-      setSeatInputs((prev) => ({ ...prev, [event.id]: '1' }));
-      if (selectedEvent?.id === event.id) {
-        const refreshed = await api.getEvent(event.id);
-        setSelectedEvent(refreshed.event);
+      if (seatLabels.length > 0) {
+        rememberSeatLabels(res.hold.id, seatLabels);
       }
-      await refreshData();
+      setSuccessMsg(
+        `Held ${res.hold.seats} seat(s) on "${event.name}" for 2 minutes. Confirm below or in My Bookings before the timer expires.`
+      );
+      const refreshed = await api.getEvent(event.id);
+      setSelectedEvent(refreshed.event);
+      await refreshData({ force: true });
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to hold seats');
-      await refreshData();
+      await refreshData({ force: true });
+      return false;
     } finally {
       setLoadingAction(null);
     }
@@ -311,15 +355,18 @@ export default function App() {
     setLoadingAction(`confirm-${hold.id}`);
     try {
       const res = await api.confirmHold(hold.id, idemKey);
+      const merged = mergeConfirmedBooking(holds, bookings, events, res);
+      setHolds(merged.holds);
+      setBookings(merged.bookings);
       setSuccessMsg(
         res.replayed
           ? `Idempotent replay: returned existing booking ${res.booking.id.slice(0, 8)}...`
           : `Booking confirmed! Reference: ${res.booking.id.slice(0, 8)}... (${res.booking.seats} seat(s))`
       );
-      await refreshData();
+      await refreshData({ force: true });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not confirm hold');
-      await refreshData();
+      await refreshData({ force: true });
     } finally {
       setLoadingAction(null);
     }
@@ -346,12 +393,12 @@ export default function App() {
     try {
       const res = await api.cancelHold(holdId);
       setSuccessMsg(
-        `Hold cancelled — ${res.hold.seats} seat(s) returned to live inventory.`
+        `Hold released — ${res.hold.seats} seat(s) returned to live inventory.`
       );
-      await refreshData();
+      await refreshData({ force: true });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not cancel hold');
-      await refreshData();
+      await refreshData({ force: true });
     } finally {
       setLoadingAction(null);
     }
@@ -365,10 +412,10 @@ export default function App() {
       setSuccessMsg(
         `Booking cancelled — ${res.booking.seats} seat(s) returned to live inventory.`
       );
-      await refreshData();
+      await refreshData({ force: true });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not cancel booking');
-      await refreshData();
+      await refreshData({ force: true });
     } finally {
       setLoadingAction(null);
     }
@@ -391,26 +438,63 @@ export default function App() {
     [bookings]
   );
 
-  const metrics = useMemo(
-    () => computeFleetMetrics(events, holds, bookings),
-    [events, holds, bookings]
+  const originSuggestions = useMemo(
+    () => Array.from(new Set(events.map((e) => e.origin).filter(Boolean))).sort(),
+    [events]
+  );
+  const destinationSuggestions = useMemo(
+    () =>
+      Array.from(new Set(events.map((e) => e.destination).filter(Boolean))).sort(),
+    [events]
   );
 
-  const filteredEvents = useMemo(
-    () => filterEvents(events, searchQuery, availabilityFilter),
-    [events, searchQuery, availabilityFilter]
+  const activeHoldSeatsByEvent = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const h of activeHolds) {
+      map.set(h.eventId, (map.get(h.eventId) ?? 0) + h.seats);
+    }
+    return map;
+  }, [activeHolds]);
+
+  const hasActiveFilters = Boolean(
+    originFilter.trim() ||
+      destinationFilter.trim() ||
+      dateFilter.trim() ||
+      availabilityFilter !== 'all'
   );
+
+  const visibleTrips = useMemo(() => {
+    const filtered = filterTrips(events, {
+      origin: originFilter,
+      destination: destinationFilter,
+      departureDate: dateFilter,
+      availability: availabilityFilter,
+    });
+    return sortTrips(filtered, sortBy);
+  }, [events, originFilter, destinationFilter, dateFilter, availabilityFilter, sortBy]);
+
+  const selectedEventActiveHolds = useMemo(() => {
+    if (!selectedEvent) return [];
+    return activeHolds.filter((h) => h.eventId === selectedEvent.id);
+  }, [activeHolds, selectedEvent]);
+
+  const clearAllFilters = () => {
+    setOriginFilter('');
+    setDestinationFilter('');
+    setDateFilter('');
+    setAvailabilityFilter('all');
+  };
 
   if (authChecking) {
     return (
-      <div className="container">
-        <div className="auth-checking card" role="status" aria-live="polite">
-          <div className="brand-badge">
+      <div className="auth-checking-shell">
+        <div className="auth-checking-box" role="status" aria-live="polite">
+          <div className="brand-mark-box brand-mark-box-navy">
             <BusIcon size={20} />
           </div>
           <div>
-            <strong>Loading SwiftShuttle</strong>
-            <p className="meta-text">Verifying your passenger session...</p>
+            <strong>SwiftShuttle</strong>
+            <p>Checking your passenger session...</p>
           </div>
         </div>
       </div>
@@ -437,27 +521,53 @@ export default function App() {
   }
 
   return (
-    <>
+    <div className="app-shell">
       <Navbar
         user={user}
         tab={tab}
-        eventsCount={events.length}
         activeItemsCount={activeHolds.length + confirmedBookings.length}
         activeHoldCount={activeHolds.length}
         isRefreshing={isRefreshing}
         lastSyncedAt={lastSyncedAt}
         syncError={syncError}
         onTabChange={handleTabChange}
+        onOpenCreateTrip={() => setShowCreateModal(true)}
         onLogout={handleLogout}
       />
 
-      <main className="container">
-        {errorMsg && (
-          <div className="alert alert-error" role="alert">
-            <span>{errorMsg}</span>
+      {tab === 'browse' && (
+        <SearchHero
+          origin={originFilter}
+          destination={destinationFilter}
+          departureDate={dateFilter}
+          originSuggestions={originSuggestions}
+          destinationSuggestions={destinationSuggestions}
+          hasActiveFilters={hasActiveFilters}
+          onOriginChange={setOriginFilter}
+          onDestinationChange={setDestinationFilter}
+          onDepartureDateChange={setDateFilter}
+          onSwapLocations={() => {
+            setOriginFilter(destinationFilter);
+            setDestinationFilter(originFilter);
+          }}
+          onSearchSubmit={(e) => {
+            e.preventDefault();
+            resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }}
+          onClearFilters={clearAllFilters}
+        />
+      )}
+
+      <main className="main-container">
+        {!selectedEvent && errorMsg && (
+          <div className="banner banner-error" role="alert">
+            <div className="banner-msg">
+              <AlertCircleIcon size={17} />
+              <span>{errorMsg}</span>
+            </div>
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="btn btn-text btn-sm"
               onClick={() => setErrorMsg(null)}
             >
               Dismiss
@@ -465,10 +575,13 @@ export default function App() {
           </div>
         )}
 
-        {successMsg && (
-          <div className="alert alert-success" role="status" aria-live="polite">
-            <span>{successMsg}</span>
-            <div className="alert-actions">
+        {!selectedEvent && successMsg && (
+          <div className="banner banner-success" role="status" aria-live="polite">
+            <div className="banner-msg">
+              <CheckCircleIcon size={17} />
+              <span>{successMsg}</span>
+            </div>
+            <div className="banner-actions">
               {tab === 'browse' && activeHolds.length > 0 && (
                 <button
                   type="button"
@@ -480,7 +593,7 @@ export default function App() {
               )}
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
+                className="btn btn-text btn-sm"
                 onClick={() => setSuccessMsg(null)}
               >
                 Dismiss
@@ -489,93 +602,91 @@ export default function App() {
           </div>
         )}
 
-        <OverviewStrip
-          metrics={metrics}
-          onOpenMyBookings={() => handleTabChange('my-bookings')}
-        />
-
         {tab === 'browse' && (
-          <>
-            <div className="page-header">
-              <div>
-                <span className="eyebrow">Real-Time Dispatch</span>
-                <h1>Live Bus &amp; Shuttle Routes</h1>
-                <p>
-                  Place atomic 2-minute seat holds. Unconfirmed holds return
-                  automatically to live inventory.
-                </p>
+          <section
+            ref={resultsRef}
+            id="trip-results"
+            className="results-section"
+            aria-label="Available bus trips"
+          >
+            <div className="results-toolbar">
+              <div className="results-heading">
+                <h2>
+                  {initialLoading
+                    ? 'Loading departures...'
+                    : `${visibleTrips.length} bus ${
+                        visibleTrips.length === 1 ? 'route' : 'routes'
+                      } available`}
+                </h2>
+                <div className="filter-pills" role="group" aria-label="Availability filter">
+                  {AVAILABILITY_FILTERS.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`filter-pill ${
+                        availabilityFilter === f.id ? 'active' : ''
+                      }`}
+                      aria-pressed={availabilityFilter === f.id}
+                      onClick={() => setAvailabilityFilter(f.id)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="header-actions">
+
+              <div className="results-controls">
+                <label htmlFor="sort-trips" className="sr-only">
+                  Sort routes
+                </label>
+                <select
+                  id="sort-trips"
+                  className="sort-select"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as TripSortOption)}
+                >
+                  <option value="newest">Sort: Recently Added</option>
+                  <option value="departure">Sort: Earliest Departure</option>
+                  <option value="availability">Sort: Most Seats Available</option>
+                </select>
+
                 <button
                   type="button"
-                  className="btn btn-ghost"
+                  className="btn btn-outline btn-sm"
                   disabled={isRefreshing}
                   onClick={() => refreshData({ manual: true })}
                 >
-                  <RefreshIcon size={15} />
+                  <RefreshIcon size={14} />
                   <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setShowCreateModal(true)}
-                >
-                  <PlusIcon size={16} />
-                  <span>Create Trip</span>
                 </button>
               </div>
             </div>
 
-            <div className="toolbar" role="region" aria-label="Route search and filters">
-              <div className="search-box">
-                <SearchIcon size={16} className="search-icon" />
-                <input
-                  type="search"
-                  placeholder="Search routes, origins, destinations, or organizers..."
-                  aria-label="Search routes"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
-
-              <div className="filter-chips" role="group" aria-label="Availability filter">
-                {AVAILABILITY_FILTERS.map((chip) => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    className={`filter-chip ${
-                      availabilityFilter === chip.id ? 'active' : ''
-                    }`}
-                    aria-pressed={availabilityFilter === chip.id}
-                    onClick={() => setAvailabilityFilter(chip.id)}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
+            <div className="demo-disclaimer-bar">
+              Sample intercity routes, coach types, schedules, and fares shown below
+              are illustrative services for seat-booking demonstration.
             </div>
 
             {initialLoading ? (
-              <div className="grid" aria-label="Loading trips">
-                {[1, 2, 3].map((n) => (
-                  <div key={n} className="card skeleton-card">
-                    <div className="skeleton-line skeleton-title" />
-                    <div className="skeleton-line skeleton-sub" />
-                    <div className="skeleton-line skeleton-bar" />
-                    <div className="skeleton-line skeleton-btn" />
+              <div className="trip-list" aria-label="Loading trip listings">
+                {[1, 2, 3].map((idx) => (
+                  <div key={idx} className="trip-row trip-row-skeleton">
+                    <div className="skeleton-block skeleton-w-40" />
+                    <div className="skeleton-block skeleton-w-60" />
+                    <div className="skeleton-block skeleton-w-25" />
                   </div>
                 ))}
               </div>
             ) : events.length === 0 ? (
-              <div className="card empty-state">
-                <BusIcon size={24} />
-                <div>
-                  <strong>No bus routes published yet</strong>
-                  <p className="meta-text">
-                    Publish a limited-capacity route to begin testing live seat holds
-                    and bookings.
-                  </p>
+              <div className="empty-panel">
+                <div className="empty-icon-circle">
+                  <BusIcon size={24} />
                 </div>
+                <h2>No bus routes scheduled yet</h2>
+                <p>
+                  Publish a new intercity bus or shuttle route to open real-time seat
+                  reservations.
+                </p>
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -585,49 +696,43 @@ export default function App() {
                   <span>Publish First Trip</span>
                 </button>
               </div>
-            ) : filteredEvents.length === 0 ? (
-              <div className="card empty-state">
-                <SearchIcon size={22} />
-                <div>
-                  <strong>No routes match your filter</strong>
-                  <p className="meta-text">
-                    Try clearing your search query or switching back to All Routes.
-                  </p>
+            ) : visibleTrips.length === 0 ? (
+              <div className="empty-panel">
+                <div className="empty-icon-circle">
+                  <SearchIcon size={24} />
                 </div>
+                <h2>No buses match your search</h2>
+                <p>
+                  Try clearing your origin, destination, or departure date filter to see
+                  all active SwiftShuttle routes.
+                </p>
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setAvailabilityFilter('all');
-                  }}
+                  className="btn btn-outline"
+                  onClick={clearAllFilters}
                 >
-                  Reset Filters
+                  Clear All Filters
                 </button>
               </div>
             ) : (
-              <div className="grid">
-                {filteredEvents.map((ev) => (
-                  <TripCard
+              <div className="trip-list">
+                {visibleTrips.map((ev) => (
+                  <TripRow
                     key={ev.id}
                     event={ev}
-                    seatInput={seatInputs[ev.id] ?? '1'}
-                    holding={loadingAction === `hold-${ev.id}`}
-                    inspecting={loadingAction === `inspect-${ev.id}`}
-                    onSeatInputChange={(value) =>
-                      setSeatInputs((prev) => ({ ...prev, [ev.id]: value }))
-                    }
-                    onPlaceHold={() => handlePlaceHold(ev)}
-                    onInspect={() => handleInspectTrip(ev.id)}
+                    userActiveHoldSeats={activeHoldSeatsByEvent.get(ev.id) ?? 0}
+                    loading={loadingAction === `inspect-${ev.id}`}
+                    onSelectSeats={() => handleOpenSeatModal(ev.id)}
                   />
                 ))}
               </div>
             )}
-          </>
+          </section>
         )}
 
         {tab === 'my-bookings' && (
           <MyBookingsView
+            userEmail={user.email}
             activeHolds={activeHolds}
             pastHolds={pastHolds}
             confirmedBookings={confirmedBookings}
@@ -645,6 +750,16 @@ export default function App() {
         )}
       </main>
 
+      <footer className="site-footer">
+        <div className="site-footer-inner">
+          <span>
+            SwiftShuttle Intercity Coach Reservations · Illustrative sample schedules
+            &amp; fares
+          </span>
+          <span>Atomic PostgreSQL row locks · 2-minute hold protection</span>
+        </div>
+      </footer>
+
       <CreateTripModal
         open={showCreateModal}
         trip={newTrip}
@@ -654,27 +769,38 @@ export default function App() {
         onSubmit={handleCreateTrip}
       />
 
-      <TripDetailsModal
+      <SeatSelectionModal
         event={selectedEvent}
-        seatInput={selectedEvent ? (seatInputs[selectedEvent.id] ?? '1') : '1'}
+        activeTripHolds={selectedEventActiveHolds}
+        nowMs={nowMs}
         syncing={
           selectedEvent ? loadingAction === `inspect-${selectedEvent.id}` : false
         }
         holding={
           selectedEvent ? loadingAction === `hold-${selectedEvent.id}` : false
         }
-        onSeatInputChange={(value) => {
-          if (!selectedEvent) return;
-          setSeatInputs((prev) => ({ ...prev, [selectedEvent.id]: value }));
-        }}
-        onPlaceHold={() => {
-          if (selectedEvent) handlePlaceHold(selectedEvent);
-        }}
+        loadingAction={loadingAction}
+        modalError={errorMsg}
+        modalSuccess={successMsg}
         onSync={() => {
-          if (selectedEvent) handleInspectTrip(selectedEvent.id);
+          if (selectedEvent) handleOpenSeatModal(selectedEvent.id);
         }}
-        onClose={() => setSelectedEvent(null)}
+        onPlaceHold={(seats, labels) =>
+          selectedEvent
+            ? handlePlaceHoldFromModal(selectedEvent, seats, labels)
+            : Promise.resolve(false)
+        }
+        onConfirmHold={handleConfirmHold}
+        onCancelHold={handleCancelHold}
+        onOpenMyBookings={() => {
+          setSelectedEvent(null);
+          handleTabChange('my-bookings');
+        }}
+        onClose={() => {
+          setSelectedEvent(null);
+          clearBanner();
+        }}
       />
-    </>
+    </div>
   );
 }

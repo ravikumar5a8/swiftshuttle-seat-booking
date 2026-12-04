@@ -1,5 +1,14 @@
-import React from 'react';
-import { BusIcon, ClockIcon, ShieldCheckIcon, TicketIcon } from './Icons';
+import React, { useState } from 'react';
+import authTerminalImg from '../assets/auth-terminal.jpg';
+import {
+  AlertCircleIcon,
+  BusIcon,
+  ClockIcon,
+  EyeIcon,
+  EyeOffIcon,
+  ShieldCheckIcon,
+  TicketIcon,
+} from './Icons';
 
 interface AuthViewProps {
   authMode: 'login' | 'signup';
@@ -20,69 +29,77 @@ export function AuthView({
   onFieldChange,
   onSubmit,
 }: AuthViewProps) {
+  const [showPassword, setShowPassword] = useState(false);
+
   return (
-    <div className="auth-shell">
-      <div className="auth-grid">
-        <section className="auth-hero" aria-label="SwiftShuttle platform overview">
-          <div className="auth-brand-row">
-            <div className="brand-badge brand-badge-lg">
-              <BusIcon size={24} />
+    <div className="auth-page">
+      <aside className="auth-editorial" aria-label="SwiftShuttle travel service">
+        <img
+          src={authTerminalImg}
+          alt="Modern SwiftShuttle passenger coach boarding at a sunlit terminal"
+          className="auth-editorial-img"
+        />
+        <div className="auth-editorial-scrim" />
+
+        <div className="auth-editorial-content">
+          <div className="auth-brand-mark">
+            <div className="brand-mark-box">
+              <BusIcon size={20} />
             </div>
             <div>
-              <span className="eyebrow">Intercity &amp; Shuttle Transit</span>
-              <h1 className="auth-title">SwiftShuttle Seat Booking</h1>
+              <span className="auth-brand-name">SwiftShuttle</span>
+              <span className="auth-brand-sub">Intercity &amp; Express Coach</span>
             </div>
           </div>
 
-          <p className="auth-lead">
-            Real-time limited-capacity seat reservations engineered for strict inventory
-            integrity under concurrent passenger demand.
-          </p>
+          <div className="auth-editorial-copy">
+            <h1>Intercity travel, reserved with certainty.</h1>
+            <p>
+              Browse scheduled routes, choose your coach seats on a live layout, and
+              lock in your booking with real-time seat protection.
+            </p>
 
-          <div className="feature-stack">
-            <div className="feature-item">
-              <div className="feature-icon">
-                <ShieldCheckIcon size={18} />
-              </div>
-              <div>
-                <strong>Zero-Oversell Locking</strong>
-                <p>
-                  Row-locked PostgreSQL transactions guarantee seat capacity is never
-                  exceeded.
-                </p>
-              </div>
-            </div>
-
-            <div className="feature-item">
-              <div className="feature-icon">
-                <ClockIcon size={18} />
-              </div>
-              <div>
-                <strong>2-Minute Automatic Hold TTL</strong>
-                <p>
-                  Unconfirmed holds expire automatically and return seats immediately to
-                  live inventory.
-                </p>
-              </div>
-            </div>
-
-            <div className="feature-item">
-              <div className="feature-icon">
-                <TicketIcon size={18} />
-              </div>
-              <div>
-                <strong>Idempotent Confirmations</strong>
-                <p>
-                  Safe network retries via persisted <code>Idempotency-Key</code>{' '}
-                  records prevent duplicate bookings.
-                </p>
-              </div>
-            </div>
+            <ul className="auth-trust-list">
+              <li>
+                <ShieldCheckIcon size={17} />
+                <span>Zero-oversell seat locking on every departure</span>
+              </li>
+              <li>
+                <ClockIcon size={17} />
+                <span>Protected 2-minute seat hold before confirmation</span>
+              </li>
+              <li>
+                <TicketIcon size={17} />
+                <span>Instant booking reference &amp; safe retry protection</span>
+              </li>
+            </ul>
           </div>
-        </section>
+        </div>
+      </aside>
 
-        <section className="card auth-card" aria-label="Account authentication">
-          <div className="segmented" role="tablist" aria-label="Authentication mode">
+      <main className="auth-form-panel">
+        <div className="auth-form-container">
+          <div className="auth-mobile-brand">
+            <div className="brand-mark-box brand-mark-box-navy">
+              <BusIcon size={18} />
+            </div>
+            <span className="brand-wordmark">SwiftShuttle</span>
+          </div>
+
+          <div className="auth-heading">
+            <h2>
+              {authMode === 'login'
+                ? 'Sign in to SwiftShuttle'
+                : 'Create your passenger account'}
+            </h2>
+            <p>
+              {authMode === 'login'
+                ? 'Access live bus schedules, manage active holds, and view your bookings.'
+                : 'Register in seconds to reserve coach seats and manage trips.'}
+            </p>
+          </div>
+
+          <div className="auth-switcher" role="tablist" aria-label="Authentication mode">
             <button
               type="button"
               role="tab"
@@ -90,7 +107,7 @@ export function AuthView({
               className={authMode === 'login' ? 'active' : ''}
               onClick={() => onModeChange('login')}
             >
-              Log in
+              Sign in
             </button>
             <button
               type="button"
@@ -103,27 +120,17 @@ export function AuthView({
             </button>
           </div>
 
-          <div className="auth-card-heading">
-            <h2>
-              {authMode === 'login' ? 'Welcome back' : 'Start booking seats'}
-            </h2>
-            <p className="meta-text">
-              {authMode === 'login'
-                ? 'Sign in to reserve seats, manage active holds, or publish routes.'
-                : 'Create a passenger account to hold seats and confirm bookings.'}
-            </p>
-          </div>
-
           {errorMsg && (
-            <div className="alert alert-error" role="alert">
+            <div className="banner banner-error" role="alert">
+              <AlertCircleIcon size={17} />
               <span>{errorMsg}</span>
             </div>
           )}
 
-          <form onSubmit={onSubmit}>
+          <form onSubmit={onSubmit} className="auth-form">
             {authMode === 'signup' && (
-              <div className="form-group">
-                <label htmlFor="auth-name">Full Name</label>
+              <div className="field">
+                <label htmlFor="auth-name">Full name</label>
                 <input
                   id="auth-name"
                   type="text"
@@ -138,8 +145,8 @@ export function AuthView({
               </div>
             )}
 
-            <div className="form-group">
-              <label htmlFor="auth-email">Email Address</label>
+            <div className="field">
+              <label htmlFor="auth-email">Email address</label>
               <input
                 id="auth-email"
                 type="email"
@@ -151,40 +158,82 @@ export function AuthView({
               />
             </div>
 
-            <div className="form-group">
+            <div className="field">
               <label htmlFor="auth-password">Password</label>
-              <input
-                id="auth-password"
-                type="password"
-                autoComplete={
-                  authMode === 'signup' ? 'new-password' : 'current-password'
-                }
-                required
-                minLength={authMode === 'signup' ? 6 : 1}
-                placeholder={
-                  authMode === 'signup'
-                    ? 'Minimum 6 characters'
-                    : 'Enter your password'
-                }
-                value={authForm.password}
-                onChange={(e) => onFieldChange('password', e.target.value)}
-              />
+              <div className="password-input-wrap">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={
+                    authMode === 'signup' ? 'new-password' : 'current-password'
+                  }
+                  required
+                  minLength={authMode === 'signup' ? 6 : 1}
+                  placeholder={
+                    authMode === 'signup'
+                      ? 'At least 6 characters'
+                      : 'Enter your password'
+                  }
+                  value={authForm.password}
+                  onChange={(e) => onFieldChange('password', e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((s) => !s)}
+                >
+                  {showPassword ? <EyeOffIcon size={17} /> : <EyeIcon size={17} />}
+                </button>
+              </div>
+              {authMode === 'signup' && (
+                <span className="field-hint">
+                  Use at least 6 characters for account security.
+                </span>
+              )}
             </div>
 
             <button
               type="submit"
-              className="btn btn-primary btn-full"
+              className="btn btn-primary btn-lg btn-full"
               disabled={loading}
             >
               {loading
-                ? 'Authenticating...'
+                ? 'Please wait...'
                 : authMode === 'signup'
-                  ? 'Create Account'
-                  : 'Log In to SwiftShuttle'}
+                  ? 'Create account & continue'
+                  : 'Sign in'}
             </button>
           </form>
-        </section>
-      </div>
+
+          <p className="auth-footer-switch">
+            {authMode === 'login' ? (
+              <>
+                New to SwiftShuttle?{' '}
+                <button
+                  type="button"
+                  className="text-link-btn"
+                  onClick={() => onModeChange('signup')}
+                >
+                  Create an account
+                </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  className="text-link-btn"
+                  onClick={() => onModeChange('login')}
+                >
+                  Sign in instead
+                </button>
+              </>
+            )}
+          </p>
+        </div>
+      </main>
     </div>
   );
 }

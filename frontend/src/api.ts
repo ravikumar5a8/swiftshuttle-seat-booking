@@ -111,7 +111,11 @@ export const api = {
     name: string;
     origin: string;
     destination: string;
+    operatorName?: string;
+    coachType?: string;
     departureTime: string | null;
+    arrivalTime?: string | null;
+    priceInr?: number;
     capacity: number;
   }) {
     return request<{ event: EventSummary }>('/api/events', {

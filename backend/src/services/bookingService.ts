@@ -9,7 +9,10 @@ export interface EventSummary {
   name: string;
   origin: string;
   destination: string;
+  coachType: string;
   departureTime: string | null;
+  arrivalTime: string | null;
+  priceInr: number | null;
   capacity: number;
   availableSeats: number;
   activeHeldSeats: number;
@@ -167,25 +170,53 @@ export async function createEvent(
     name: string;
     origin: string;
     destination: string;
+    operatorName?: string;
+    coachType?: string;
     departureTime: string | null;
+    arrivalTime?: string | null;
+    priceInr?: number;
     capacity: number;
   }
 ): Promise<EventSummary> {
   const id = crypto.randomUUID();
+  const operatorName = (params.operatorName ?? '').trim();
+  const coachType = (params.coachType ?? 'AC Seater').trim() || 'AC Seater';
+  const arrivalTime = params.arrivalTime ?? null;
+  const priceInr = Number.isInteger(params.priceInr) && (params.priceInr ?? 0) > 0
+    ? Number(params.priceInr)
+    : 0;
+
   const res = await db.query<{
     id: string;
     organizer_id: string;
     name: string;
     origin: string;
     destination: string;
+    operator_name: string;
+    coach_type: string;
     departure_time: Date | string | null;
+    arrival_time: Date | string | null;
+    price_inr: number;
     capacity: number;
     remaining_seats: number;
     created_at: Date | string;
   }>(
     `
-    INSERT INTO events (id, organizer_id, name, origin, destination, departure_time, capacity, remaining_seats)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+    INSERT INTO events (
+      id,
+      organizer_id,
+      name,
+      origin,
+      destination,
+      operator_name,
+      coach_type,
+      departure_time,
+      arrival_time,
+      price_inr,
+      capacity,
+      remaining_seats
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
     RETURNING *
     `,
     [
@@ -194,7 +225,11 @@ export async function createEvent(
       params.name,
       params.origin,
       params.destination,
+      operatorName,
+      coachType,
       params.departureTime,
+      arrivalTime,
+      priceInr,
       params.capacity,
     ]
   );
@@ -208,11 +243,14 @@ export async function createEvent(
   return {
     id: row.id,
     organizerId: row.organizer_id,
-    organizerName: orgRes.rows[0]?.name ?? 'Organizer',
+    organizerName: row.operator_name || orgRes.rows[0]?.name || 'Organizer',
     name: row.name,
     origin: row.origin,
     destination: row.destination,
+    coachType: row.coach_type || 'AC Seater',
     departureTime: row.departure_time ? toIso(row.departure_time) : null,
+    arrivalTime: row.arrival_time ? toIso(row.arrival_time) : null,
+    priceInr: Number(row.price_inr) > 0 ? Number(row.price_inr) : null,
     capacity: Number(row.capacity),
     availableSeats: Number(row.remaining_seats),
     activeHeldSeats: 0,
@@ -231,7 +269,10 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
     name: string;
     origin: string;
     destination: string;
+    coach_type: string;
     departure_time: Date | string | null;
+    arrival_time: Date | string | null;
+    price_inr: number;
     capacity: number;
     remaining_seats: number;
     stale_unclaimed_seats: number;
@@ -243,11 +284,14 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
     SELECT
       e.id,
       e.organizer_id,
-      u.name AS organizer_name,
+      COALESCE(NULLIF(e.operator_name, ''), u.name) AS organizer_name,
       e.name,
       e.origin,
       e.destination,
+      e.coach_type,
       e.departure_time,
+      e.arrival_time,
+      e.price_inr,
       e.capacity,
       e.remaining_seats,
       COALESCE((
@@ -268,6 +312,7 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
       e.created_at
     FROM events e
     JOIN users u ON u.id = e.organizer_id
+    WHERE e.is_archived = FALSE
     ORDER BY e.created_at DESC
     `
   );
@@ -279,7 +324,10 @@ export async function listEvents(db: Database): Promise<EventSummary[]> {
     name: r.name,
     origin: r.origin,
     destination: r.destination,
+    coachType: r.coach_type || 'AC Seater',
     departureTime: r.departure_time ? toIso(r.departure_time) : null,
+    arrivalTime: r.arrival_time ? toIso(r.arrival_time) : null,
+    priceInr: Number(r.price_inr) > 0 ? Number(r.price_inr) : null,
     capacity: Number(r.capacity),
     availableSeats: Number(r.remaining_seats) + Number(r.stale_unclaimed_seats),
     activeHeldSeats: Number(r.active_held_seats),
@@ -310,7 +358,10 @@ export async function getEventById(
       name: string;
       origin: string;
       destination: string;
+      coach_type: string;
       departure_time: Date | string | null;
+      arrival_time: Date | string | null;
+      price_inr: number;
       capacity: number;
       remaining_seats: number;
       active_held_seats: number;
@@ -321,11 +372,14 @@ export async function getEventById(
       SELECT
         e.id,
         e.organizer_id,
-        u.name AS organizer_name,
+        COALESCE(NULLIF(e.operator_name, ''), u.name) AS organizer_name,
         e.name,
         e.origin,
         e.destination,
+        e.coach_type,
         e.departure_time,
+        e.arrival_time,
+        e.price_inr,
         e.capacity,
         e.remaining_seats,
         COALESCE((
@@ -354,7 +408,10 @@ export async function getEventById(
       name: r.name,
       origin: r.origin,
       destination: r.destination,
+      coachType: r.coach_type || 'AC Seater',
       departureTime: r.departure_time ? toIso(r.departure_time) : null,
+      arrivalTime: r.arrival_time ? toIso(r.arrival_time) : null,
+      priceInr: Number(r.price_inr) > 0 ? Number(r.price_inr) : null,
       capacity: Number(r.capacity),
       availableSeats: Number(r.remaining_seats),
       activeHeldSeats: Number(r.active_held_seats),

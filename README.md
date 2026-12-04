@@ -23,10 +23,14 @@ Every seat hold, confirmation, cancellation, and TTL expiration is backed by dat
 ```text
 seat-booking/
 ├── backend/
-│   ├── migrations/001_init.sql      # PostgreSQL schema, CHECKs, UNIQUE constraints, indexes
+│   ├── migrations/
+│   │   ├── 001_init.sql                  # Core PostgreSQL schema, CHECKs, UNIQUE constraints, indexes
+│   │   └── 002_commercial_trip_fields.sql # Commercial route fields (operator, coach type, arrival, fare, archive)
 │   ├── src/
+│   │   ├── config.ts                # Env loading, numeric validation, Neon SSL & pool helpers
 │   │   ├── db/database.ts           # Unified pg Pool (prod) & PGlite (local) adapter
 │   │   ├── db/migrate.ts            # CLI migration runner
+│   │   ├── db/seed.ts               # Idempotent sample intercity route seeding
 │   │   ├── services/bookingService.ts # Core transactional hold/confirm/cancel/expiry logic
 │   │   ├── routes/authRoutes.ts     # Signup, login, /me
 │   │   ├── routes/bookingRoutes.ts  # Events, holds, confirms, cancellations, my-bookings
@@ -34,11 +38,19 @@ seat-booking/
 │   │   ├── validation.ts            # Zod input schemas & UUID validation
 │   │   ├── app.ts                   # Express app + static React serving + error handler
 │   │   └── index.ts                 # Server bootstrap + demo trip seeding + TTL sweeper
-│   └── tests/booking.test.ts        # Concurrency, TTL, idempotency, authz & edge-case tests
+│   └── tests/
+│       ├── booking.test.ts          # Concurrency, TTL, idempotency, authz & ledger reconciliation tests
+│       ├── concurrency100.test.ts   # 100-simultaneous-users vs 10-seats G1 stress test
+│       └── config.test.ts           # Config, Neon SSL & sweeper unit tests
 ├── frontend/
-│   ├── src/App.tsx                  # Auth, Browse Trips, Create Trip, My Bookings + TTL timers
-│   ├── src/api.ts                   # Typed fetch wrapper with Bearer auth
-│   └── src/styles.css               # Responsive dark transit UI
+│   ├── src/
+│   │   ├── App.tsx                  # Auth, Search Hero, Trip Listings, Coach Seat Map, My Bookings
+│   │   ├── api.ts                   # Typed fetch wrapper with Bearer auth & X-Server-Time sync
+│   │   ├── utils.ts                 # Coach seat layout, trip filters/sorting, countdowns, idempotency helpers
+│   │   ├── components/              # AuthView, Navbar, SearchHero, TripRow, SeatSelectionModal, MyBookingsView, CreateTripModal
+│   │   ├── assets/                  # Editorial coach & terminal travel photography
+│   │   └── styles.css               # Responsive light commercial travel UI
+│   └── tests/utils.test.ts          # Frontend utility & API client tests
 ├── render.yaml                      # One-click Render Web Service + Managed PostgreSQL blueprint
 ├── PROMPTS.md                       # Dated AI prompt & debugging log
 └── package.json                     # Workspace build/test/start scripts
@@ -100,7 +112,7 @@ All endpoints except `/api/health`, `/api/auth/signup`, and `/api/auth/login` re
 | `GET` | `/api/auth/me` | Return current authenticated user |
 | `GET` | `/api/events` | List bus trips with live availability (auto-expires stale holds) |
 | `GET` | `/api/events/:eventId` | Single trip details & reconciled seat counts |
-| `POST` | `/api/events` | Create trip (`name`, `capacity`, optional `origin`, `destination`, `departureTime`) |
+| `POST` | `/api/events` | Create trip (`name`, `capacity`, optional `origin`, `destination`, `operatorName`, `coachType`, `departureTime`, `arrivalTime`, `priceInr`) |
 | `POST` | `/api/events/:eventId/holds` | Hold `1..N` seats (`seats`, optional `ttlSeconds` 1–600, default 120) |
 | `POST` | `/api/holds/:holdId/confirm` | Confirm hold into booking; requires `Idempotency-Key` header or `idempotencyKey` |
 | `POST` | `/api/holds/:holdId/cancel` | Cancel active hold and return seats (`DELETE /api/holds/:holdId` also supported) |

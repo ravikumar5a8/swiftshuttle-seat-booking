@@ -89,7 +89,11 @@ export function createBookingRouter(
         name: parsed.data.name,
         origin: parsed.data.origin,
         destination: parsed.data.destination,
+        operatorName: parsed.data.operatorName,
+        coachType: parsed.data.coachType,
         departureTime: parsed.data.departureTime ?? null,
+        arrivalTime: parsed.data.arrivalTime ?? null,
+        priceInr: parsed.data.priceInr,
         capacity: parsed.data.capacity,
       });
 

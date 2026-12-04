@@ -529,7 +529,7 @@ describe('Bus Seat Booking Backend (G1-G5 & Edge Cases)', () => {
     assert.equal(listed.confirmedSeats, 0);
   });
 
-  it('seeds demo routes at most once under concurrent startup calls', async () => {
+  it('seeds commercial intercity routes idempotently across concurrent and repeated calls', async () => {
     const isolatedDb = createDatabase({ pgliteDir: ':memory:' });
     await isolatedDb.migrate();
     try {
@@ -539,12 +539,120 @@ describe('Bus Seat Booking Backend (G1-G5 & Edge Cases)', () => {
       ]);
       assert.equal(results.filter(Boolean).length, 1);
 
+      // Repeated call must remain idempotent and create zero duplicates
+      const repeat = await seedDemoRoutes(isolatedDb);
+      assert.equal(repeat, false);
+
       const countRes = await isolatedDb.query<{ count: string }>(
-        'SELECT COUNT(*)::text AS count FROM events'
+        'SELECT COUNT(*)::text AS count FROM events WHERE is_archived = FALSE'
       );
-      assert.equal(Number(countRes.rows[0]?.count ?? 0), 3);
+      assert.equal(Number(countRes.rows[0]?.count ?? 0), 6);
     } finally {
       await isolatedDb.close();
     }
+  });
+
+  it('shows confirmed bookings only in the owning user My Bookings and separates expired holds from global trip counts', async () => {
+    const userA = await signupUser('Booking Owner A');
+    const userB = await signupUser('Other Passenger B');
+    const trip = await createTrip(userA.token, 10, 'Visibility Express');
+
+    // User A holds 2 seats and confirms
+    const holdConfirmRes = await api<{ hold: { id: string } }>(
+      `/api/events/${trip.id}/holds`,
+      {
+        method: 'POST',
+        token: userA.token,
+        body: { seats: 2 },
+      }
+    );
+    assert.equal(holdConfirmRes.status, 201);
+
+    const confirmRes = await api<{ booking: { id: string; userId: string; status: string } }>(
+      `/api/holds/${holdConfirmRes.data.hold.id}/confirm`,
+      {
+        method: 'POST',
+        token: userA.token,
+        headers: { 'Idempotency-Key': 'visibility-confirm-a1' },
+      }
+    );
+    assert.equal(confirmRes.status, 201);
+    assert.equal(confirmRes.data.booking.userId, userA.userId);
+    assert.equal(confirmRes.data.booking.status, 'confirmed');
+
+    // User A also has a 1-seat hold that expires
+    const expiredHoldRes = await api<{ hold: { id: string } }>(
+      `/api/events/${trip.id}/holds`,
+      {
+        method: 'POST',
+        token: userA.token,
+        body: { seats: 1, ttlSeconds: 1 },
+      }
+    );
+    assert.equal(expiredHoldRes.status, 201);
+    await new Promise((r) => setTimeout(r, 1200));
+
+    // User B sees global booked count (2) on Home /events, but 0 personal bookings in /my-bookings
+    const userBEvents = await api<{
+      events: Array<{ id: string; confirmedSeats: number; availableSeats: number }>;
+    }>('/api/events', { token: userB.token });
+    const tripForB = userBEvents.data.events.find((e) => e.id === trip.id);
+    assert.ok(tripForB);
+    assert.equal(tripForB.confirmedSeats, 2);
+    assert.equal(tripForB.availableSeats, 8);
+
+    const userBBookings = await api<{ holds: unknown[]; bookings: unknown[] }>(
+      '/api/my-bookings',
+      { token: userB.token }
+    );
+    assert.equal(userBBookings.status, 200);
+    assert.equal(userBBookings.data.bookings.length, 0);
+    assert.equal(userBBookings.data.holds.length, 0);
+
+    // User A sees their confirmed booking in bookings and their expired hold separately in holds
+    const userABookings = await api<{
+      holds: Array<{ id: string; status: string }>;
+      bookings: Array<{
+        id: string;
+        userId: string;
+        status: string;
+        seats: number;
+        eventName: string;
+      }>;
+    }>('/api/my-bookings', { token: userA.token });
+
+    assert.equal(userABookings.status, 200);
+    assert.equal(userABookings.data.bookings.length, 1);
+    assert.equal(userABookings.data.bookings[0].id, confirmRes.data.booking.id);
+    assert.equal(userABookings.data.bookings[0].userId, userA.userId);
+    assert.equal(userABookings.data.bookings[0].status, 'confirmed');
+    assert.equal(userABookings.data.bookings[0].seats, 2);
+    assert.equal(userABookings.data.bookings[0].eventName, 'Visibility Express');
+
+    const expiredHold = userABookings.data.holds.find(
+      (h) => h.id === expiredHoldRes.data.hold.id
+    );
+    assert.equal(expiredHold?.status, 'expired');
+
+    // Archiving an event hides it from Home (/api/events) while preserving it in My Bookings (/api/my-bookings)
+    await db.query('UPDATE events SET is_archived = TRUE WHERE id = $1', [trip.id]);
+    const afterArchiveEvents = await api<{ events: Array<{ id: string }> }>(
+      '/api/events',
+      { token: userA.token }
+    );
+    assert.equal(
+      afterArchiveEvents.data.events.some((e) => e.id === trip.id),
+      false
+    );
+
+    const afterArchiveMyBookings = await api<{
+      bookings: Array<{ id: string }>;
+      holds: Array<{ id: string }>;
+    }>('/api/my-bookings', { token: userA.token });
+    assert.equal(afterArchiveMyBookings.data.bookings.length, 1);
+    assert.equal(
+      afterArchiveMyBookings.data.bookings[0].id,
+      confirmRes.data.booking.id
+    );
   });
 });

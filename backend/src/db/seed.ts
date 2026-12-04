@@ -2,10 +2,91 @@ import crypto from 'node:crypto';
 import { Database } from './database.js';
 import { hashPassword } from '../auth.js';
 
+export interface SampleRouteDefinition {
+  name: string;
+  origin: string;
+  destination: string;
+  operatorName: string;
+  coachType: string;
+  capacity: number;
+  priceInr: number;
+  departureOffsetHours: number;
+  durationHours: number;
+}
+
+export const SAMPLE_INTERCITY_ROUTES: ReadonlyArray<SampleRouteDefinition> = [
+  {
+    name: 'Hyderabad – Vijayawada Express',
+    origin: 'Hyderabad MGBS',
+    destination: 'Vijayawada PNBS',
+    operatorName: 'SwiftShuttle Intercity',
+    coachType: 'AC Seater',
+    capacity: 40,
+    priceInr: 650,
+    departureOffsetHours: 3,
+    durationHours: 5.5,
+  },
+  {
+    name: 'Hyderabad – Bengaluru Intercity',
+    origin: 'Hyderabad Central',
+    destination: 'Bengaluru Majestic',
+    operatorName: 'SwiftShuttle Premier',
+    coachType: 'Volvo-Style Multi-Axle AC',
+    capacity: 36,
+    priceInr: 1290,
+    departureOffsetHours: 5,
+    durationHours: 9.25,
+  },
+  {
+    name: 'Vijayawada – Chennai Express',
+    origin: 'Vijayawada PNBS',
+    destination: 'Chennai Koyambedu',
+    operatorName: 'Coastal Link Coaches',
+    coachType: 'AC Sleeper',
+    capacity: 30,
+    priceInr: 980,
+    departureOffsetHours: 6,
+    durationHours: 7.75,
+  },
+  {
+    name: 'Kadapa – Hyderabad Superfast',
+    origin: 'Kadapa Old Bus Stand',
+    destination: 'Hyderabad MGBS',
+    operatorName: 'Rayalaseema Coach Lines',
+    coachType: 'AC Seater',
+    capacity: 40,
+    priceInr: 740,
+    departureOffsetHours: 4,
+    durationHours: 7,
+  },
+  {
+    name: 'Warangal – Hyderabad Intercity',
+    origin: 'Warangal Hanamkonda',
+    destination: 'Hyderabad Uppal',
+    operatorName: 'Deccan Express Shuttle',
+    coachType: 'AC Seater',
+    capacity: 28,
+    priceInr: 320,
+    departureOffsetHours: 2,
+    durationHours: 2.75,
+  },
+  {
+    name: 'Tirupati – Bengaluru Express',
+    origin: 'Tirupati Central',
+    destination: 'Bengaluru Kempegowda',
+    operatorName: 'Southern Star Transit',
+    coachType: 'Volvo-Style AC Seater',
+    capacity: 36,
+    priceInr: 590,
+    departureOffsetHours: 4.5,
+    durationHours: 5,
+  },
+];
+
 /**
- * Seeds initial demo bus routes if the events table is empty.
- * Uses a transaction and advisory lock on PostgreSQL so concurrent startups
- * cannot insert duplicate demo routes.
+ * Idempotently seeds realistic sample intercity routes when no active
+ * (non-archived) routes exist. Uses a transaction and advisory lock on
+ * PostgreSQL so concurrent startups never create duplicate routes.
  */
 export async function seedDemoRoutes(db: Database): Promise<boolean> {
   if (process.env.SEED_DEMO === 'false') return false;
@@ -19,7 +100,7 @@ export async function seedDemoRoutes(db: Database): Promise<boolean> {
     }
 
     const countRes = await tx.query<{ count: string }>(
-      'SELECT COUNT(*)::text AS count FROM events'
+      'SELECT COUNT(*)::text AS count FROM events WHERE is_archived = FALSE'
     );
     if (Number(countRes.rows[0]?.count ?? 0) > 0) {
       return false;
@@ -41,35 +122,38 @@ export async function seedDemoRoutes(db: Database): Promise<boolean> {
     const organizerId = orgRes.rows[0].id;
 
     const now = Date.now();
-    const demoTrips = [
-      {
-        name: 'Morning Express #101',
-        origin: 'Hyderabad Central',
-        destination: 'Bengaluru Majestic',
-        departureTime: new Date(now + 4 * 3600 * 1000).toISOString(),
-        capacity: 40,
-      },
-      {
-        name: 'Campus Tech Shuttle #204',
-        origin: 'HITEC City Hub',
-        destination: 'Airport Terminal 1',
-        departureTime: new Date(now + 2 * 3600 * 1000).toISOString(),
-        capacity: 18,
-      },
-      {
-        name: 'Night Sleeper Coach #309',
-        origin: 'Pune Shivajinagar',
-        destination: 'Mumbai Dadar',
-        departureTime: new Date(now + 8 * 3600 * 1000).toISOString(),
-        capacity: 24,
-      },
-    ];
+    for (const trip of SAMPLE_INTERCITY_ROUTES) {
+      const existing = await tx.query<{ id: string }>(
+        'SELECT id FROM events WHERE name = $1 AND is_archived = FALSE',
+        [trip.name]
+      );
+      if (existing.rowCount > 0) continue;
 
-    for (const trip of demoTrips) {
+      const departureTime = new Date(
+        now + trip.departureOffsetHours * 3600 * 1000
+      ).toISOString();
+      const arrivalTime = new Date(
+        now + (trip.departureOffsetHours + trip.durationHours) * 3600 * 1000
+      ).toISOString();
+
       await tx.query(
         `
-        INSERT INTO events (id, organizer_id, name, origin, destination, departure_time, capacity, remaining_seats)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+        INSERT INTO events (
+          id,
+          organizer_id,
+          name,
+          origin,
+          destination,
+          operator_name,
+          coach_type,
+          departure_time,
+          arrival_time,
+          price_inr,
+          is_archived,
+          capacity,
+          remaining_seats
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11, $11)
         `,
         [
           crypto.randomUUID(),
@@ -77,7 +161,11 @@ export async function seedDemoRoutes(db: Database): Promise<boolean> {
           trip.name,
           trip.origin,
           trip.destination,
-          trip.departureTime,
+          trip.operatorName,
+          trip.coachType,
+          departureTime,
+          arrivalTime,
+          trip.priceInr,
           trip.capacity,
         ]
       );

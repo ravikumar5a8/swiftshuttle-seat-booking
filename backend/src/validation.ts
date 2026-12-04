@@ -29,11 +29,25 @@ export const createEventSchema = z.object({
     .max(140),
   origin: z.string().trim().max(100).optional().default(''),
   destination: z.string().trim().max(100).optional().default(''),
+  operatorName: z.string().trim().max(100).optional().default(''),
+  coachType: z.string().trim().max(60).optional().default('AC Seater'),
   departureTime: z
     .string()
     .datetime({ offset: true })
     .optional()
     .nullable(),
+  arrivalTime: z
+    .string()
+    .datetime({ offset: true })
+    .optional()
+    .nullable(),
+  priceInr: z
+    .number()
+    .int('Ticket price must be a whole integer')
+    .min(0, 'Ticket price cannot be negative')
+    .max(100000, 'Ticket price cannot exceed 100,000')
+    .optional()
+    .default(0),
   capacity: z
     .number()
     .int('Capacity must be a whole integer')

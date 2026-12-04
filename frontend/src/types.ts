@@ -11,7 +11,10 @@ export interface EventSummary {
   name: string;
   origin: string;
   destination: string;
+  coachType: string;
   departureTime: string | null;
+  arrivalTime: string | null;
+  priceInr: number | null;
   capacity: number;
   availableSeats: number;
   activeHeldSeats: number;

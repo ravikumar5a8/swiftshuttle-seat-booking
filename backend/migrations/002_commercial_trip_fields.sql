@@ -1,0 +1,9 @@
+ALTER TABLE events
+  ADD COLUMN IF NOT EXISTS operator_name TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS coach_type TEXT NOT NULL DEFAULT 'AC Seater',
+  ADD COLUMN IF NOT EXISTS arrival_time TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS price_inr INTEGER NOT NULL DEFAULT 0 CHECK (price_inr >= 0),
+  ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE INDEX IF NOT EXISTS idx_events_active_created
+  ON events(is_archived, created_at DESC);
